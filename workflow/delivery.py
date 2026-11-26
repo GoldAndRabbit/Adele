@@ -167,6 +167,9 @@ def run(concert, remote, run_id, only=None, *, platforms=None):
         folder = PRODUCTS / concert.slug / name / run_id
         folder.mkdir(parents=True)
         dual_render.configure(concert, item, folder)
+        # Measured once where the source is readable; the executing Mac only reads the record.
+        policy['picture_box'] = dual_render.picture_box(policy)
+        write_json(folder / 'policy.json', policy)
         dual_render.assets()
         shutil.copyfile(d / 'watermark.json', folder / 'watermark.json')
         policy['content_check'] = job_certificate(reports[name], folder, hashes[source])

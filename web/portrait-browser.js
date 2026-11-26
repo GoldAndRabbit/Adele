@@ -172,8 +172,8 @@ function horizontalCaptionBand(video, data) {
   const ctx = canvas.getContext('2d');
   const style = {size:60, color:'#FFFFFF', outline:3, marginL:36, marginR:36, marginV:24, align:2, box:null};
   const english = new SubRenderer(picture, {playResX:1920, playResY:1080, styles:previewSpeechStyles(style, data.style.speech_color), events:[]});
-  const chinese = new SubRenderer(band, {playResX:1920, playResY:68,
-    styles:previewSpeechStyles({...style, align:8, marginV:2}, data.style.speech_color), events:[]});
+  const chinese = new SubRenderer(band, {playResX:1920, playResY:53,
+    styles:previewSpeechStyles({...style, align:8, marginV:-22}, data.style.speech_color), events:[]});
   const notes = previewNotes(data);
   const noteRenderer = new SubRenderer(el, {playResX:1920, playResY:1136, styles:{
     Note:previewNoteStyle(data.style.annotation,'landscape',0)
@@ -202,7 +202,7 @@ function horizontalCaptionBand(video, data) {
   }
   function layout() {
     english.layout(picture.clientWidth, picture.clientHeight, Number(video.style.aspectRatio) || video.videoWidth / video.videoHeight || 16/9);
-    chinese.layout(band.clientWidth, band.clientHeight, 1920/68);
+    chinese.layout(band.clientWidth, band.clientHeight, 1920/53);
     noteRenderer.layout(el.clientWidth, el.clientHeight, el.clientWidth/el.clientHeight);
     englishCues = cues.map(c => previewTitleCue(c) ? previewTitleEvent(c, style.size) : caption(c, c.orig, english, picture.clientWidth));
     chineseCues = cues.filter(c => !previewTitleCue(c)).map(c => caption(c, (c.zh || '').replace(/[♪♫♬🎵🎶]/gu, ''), chinese, band.clientWidth));

@@ -17,6 +17,37 @@ def configure(concert, item, output):
  policy=json.loads((C.dir/'vertical_source.json').read_text())['songs'][item['name']]
  START=0;DURATION=policy['slice'][1]-policy['slice'][0]
 FF=['/opt/homebrew/bin/ffmpeg','-nostdin','-hide_banner','-loglevel','warning','-y'];FONT='/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf'
+FULL_BOX={'x':0.0,'y':0.0,'w':1.0,'h':1.0}
+def picture_box(policy):
+ """Fractions of the padded 16:9 frame occupied by real picture (no letterbox bars).
+
+ The decoder fits any source into 1920x1080 with pad, so a 2:1 concert gets bars; sources
+ that already carry baked-in bars are measured with cropdetect over the selected slice."""
+ from workflow.letterbox import detect
+ src=policy['source'];t0,t1=policy['slice']
+ probe=sp.run(['/opt/homebrew/bin/ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height,sample_aspect_ratio','-of','csv=p=0',src],capture_output=True,text=True,check=True).stdout.strip().split(',')
+ w0,h0=int(probe[0]),int(probe[1])
+ try:
+  a,b=probe[2].split(':');sar=float(a)/float(b) if float(b) and float(a) else 1.0
+ except Exception:sar=1.0
+ box=detect(src,t0,t1)
+ dw=w0*sar;fit=min(1920/dw,1080/h0);pw,ph=dw*fit,h0*fit
+ ox,oy=(1920-pw)/2,(1080-ph)/2
+ out={'x':(ox+pw*box['x'])/1920,'y':(oy+ph*box['y'])/1080,'w':pw*box['w']/1920,'h':ph*box['h']/1080}
+ for lo,size in (('x','w'),('y','h')):
+  if out[lo]<.005 and out[size]>.99:out[lo],out[size]=0.0,1.0
+ return {k:round(v,4) for k,v in out.items()}
+def picture():
+ """Picture box recorded in the job's policy.json; a missing record means a full 16:9 frame."""
+ try:return {**FULL_BOX,**json.loads((W/'policy.json').read_text()).get('picture_box',{})}
+ except (OSError,ValueError):return dict(FULL_BOX)
+def landscape_geometry(box):
+ """Picture is always 3840x2054 with a 106px caption strip below, like 16:9 sources.
+
+ Returns (kept height, rendered picture (w,h) after cover-scaling the box, kept size);
+ wider-than-16:9 sources lose their side edges instead of shrinking the picture."""
+ bw,bh=1920*box['w'],1080*box['h'];k=max(3840/bw,2054/bh)
+ return 2054,(bw*k,bh*k)
 def save(p,v):
  write_json(p,v)
 def timing(stage,seconds,**kw):
@@ -31,7 +62,7 @@ def assets():
  speech_bgr=bytes.fromhex(data['style']['speech_color'][1:])[::-1].hex().upper()
  speech_override=r'{\c&H'+speech_bgr+'&}'
  image=Image.new('RGBA',(1080,1920));draw_portrait_header(image,labels['song'],labels['en'],'',labels['event'],True,song_zh=labels['song_zh']);image.save(W/'header.png')
- for kind,width,height,fade in [('portrait',1080,608,56),('landscape',3840,2054,44)]:
+ for kind,width,height,fade in [('portrait',1080,608,56),('landscape',3840,landscape_geometry(picture())[0],44)]:
   mask=Image.new('L',(width,height),255);draw=ImageDraw.Draw(mask)
   for y in range(height-fade,height):draw.line((0,y,width,y),fill=round(255*(height-1-y)/fade))
   mask.save(W/f'{kind}-mask.png')
@@ -39,7 +70,9 @@ def assets():
   out=pysubs2.SSAFile();out.info.update(PlayResX=str(1080 if kind=='portrait' else 3840),PlayResY=str(1920 if kind=='portrait' else 2160),WrapStyle='2',ScaledBorderAndShadow='yes')
   note=data['style']['annotation']
   scale=1 if kind=='portrait' else 2
-  specs={'EN':(36,8,1344),'ZH':(72,8,1272)} if kind=='portrait' else {'EN':(120,2,154),'ZH':(120,8,2010)}
+  # Landscape captions hang from the picture's bottom edge: English is the picture's last line, Chinese sits right under it.
+  ph=2054
+  specs={'EN':(36,8,1344),'ZH':(72,8,1272)} if kind=='portrait' else {'EN':(120,2,2160-ph+48),'ZH':(120,8,ph-44)}
   specs['Note']=(note[kind+'_size']*scale,8,(656 if kind=='portrait' else 0)+note['top_inset']*scale)
   note_color=pysubs2.Color(*bytes.fromhex(note['color'][1:]))
   for key,(size,align,y) in specs.items():
@@ -78,19 +111,21 @@ def graph(kind):
   g+='[u]crop=iw:ih/2:0:0,scale=270:240:force_original_aspect_ratio=increase,crop=270:240,gblur=sigma=12,scale=1080:960[ub];'
   g+='[l]crop=iw:ih*.3:0:ih-oh,scale=270:240:force_original_aspect_ratio=increase,crop=270:240,gblur=sigma=28,scale=1080:960[lb];'
   g+='[ub][lb]vstack[bg];[bg][cs]overlay=0:656:shortest=1[bgc];[bgc][1:v]overlay=0:0:shortest=1[base];'
-  x,y,vw,vh=0,656,1080,608
+  x,y,vw,vh=0,656,1080,608;ww=vw
  else:
-  g='[0:v]split=3[c][bg][edge];[c]scale=3840:2160:flags=lanczos,crop=3840:2054:0:53,format=rgb24[c0];[c0][2:v]alphamerge[cs];'
+  box=picture();ph,(rw,rh)=landscape_geometry(box);top=ph-44
+  trim='' if box==FULL_BOX else f"crop=trunc(iw*{box['w']}/2)*2:trunc(ih*{box['h']}/2)*2:trunc(iw*{box['x']}/2)*2:trunc(ih*{box['y']}/2)*2,"
+  g=f'[0:v]{trim}split=3[c][bg][edge];[c]scale=3840:{ph}:force_original_aspect_ratio=increase:flags=lanczos,crop=3840:{ph},format=rgb24[c0];[c0][2:v]alphamerge[cs];'
   g+='[bg]scale=384:216,gblur=sigma=12,scale=3840:2160[bg0];'
-  g+='[edge]crop=iw:ih*.035:0:ih-oh-26,scale=480:20,gblur=sigma=8,scale=3840:150[edge0];'
-  g+='[bg0][edge0]overlay=0:2010:shortest=1[bg1];[bg1][cs]overlay=0:0:shortest=1[base];'
-  x,y,vw,vh=0,-53,3840,2160
+  g+=f'[edge]crop=iw:ih*.035:0:ih-oh-26,scale=480:20,gblur=sigma=8,scale=3840:{2160-top}[edge0];'
+  g+=f'[bg0][edge0]overlay=0:{top}:shortest=1[bg1];[bg1][cs]overlay=0:0:shortest=1[base];'
+  x,y,vw,vh=-(rw-3840)/2,-(rh-ph)/2,rw,rh;ww=rw
  plan=json.loads((D/'watermark.json').read_text());items=[i for i in plan['items'] if i['t']+i['dur']>START]
  if items:
   g+='[3:v]split='+str(len(items))+''.join(f'[logo{i}]' for i in range(len(items)))+';'
   last='base'
   for i,item in enumerate(items):
-   st=item['t']-START;end=st+item['dur'];fade=item['fade'];width=round(vw*plan['width'])
+   st=item['t']-START;end=st+item['dur'];fade=item['fade'];width=round(ww*plan['width'])
    g+=f"[logo{i}]scale={width}:-1,format=rgba,colorchannelmixer=aa={plan['opacity']},fade=t=in:st={st}:d={fade}:alpha=1,fade=t=out:st={end-fade}:d={fade}:alpha=1[wm{i}];"
    g+=f"[{last}][wm{i}]overlay=x={x+vw*item['x']}:y={y+vh*item['y']}:shortest=1:enable='between(t,{st},{end})'[marked{i}];";last=f'marked{i}'
  else:last='base'

@@ -57,3 +57,26 @@ class ParallelDeliveryTest(unittest.TestCase):
   encode.assert_called_once_with('landscape',commit=False)
 
 if __name__=='__main__':unittest.main()
+
+
+class LetterboxGeometryTest(unittest.TestCase):
+ def test_picture_keeps_2054_strip_for_any_source(self):
+  from workflow import dual_render
+  kept,(w,h)=dual_render.landscape_geometry({'x':0,'y':.0556,'w':1,'h':.8889})
+  self.assertEqual(kept,2054);self.assertGreaterEqual(w,3840);self.assertAlmostEqual(h,2054,delta=1)
+  kept,(w,h)=dual_render.landscape_geometry(dual_render.FULL_BOX)
+  self.assertEqual((kept,round(w),round(h)),(2054,3840,2160))
+
+
+class LetterboxGuardTest(unittest.TestCase):
+ def _clip(self,folder,vf):
+  import subprocess
+  out=Path(folder)/'c.mp4'
+  subprocess.run(['/opt/homebrew/bin/ffmpeg','-v','error','-y','-f','lavfi','-i','testsrc2=s=3840x2160:d=3:r=10','-vf',vf,'-pix_fmt','yuv420p',str(out)],check=True)
+  return out
+ def test_black_top_bar_is_rejected_and_full_picture_passes(self):
+  from workflow.media import check_no_letterbox
+  with tempfile.TemporaryDirectory() as folder:
+   bar=self._clip(folder,'drawbox=x=0:y=0:w=3840:h=60:color=black:t=fill,drawbox=x=0:y=1980:w=3840:h=70:color=black:t=fill')
+   with self.assertRaises(ValueError):check_no_letterbox(bar,3)
+   check_no_letterbox(self._clip(folder,'null'),3)

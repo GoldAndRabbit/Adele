@@ -671,7 +671,7 @@ html { scrollbar-gutter: stable; }
 
 .horizontal-caption-picture { position:relative; width:100%; }
 .horizontal-caption-picture > video { display:block; width:100%; }
-.horizontal-caption-stage .horizontal-caption-band { aspect-ratio:1920 / 68; }
+.horizontal-caption-stage .horizontal-caption-band { aspect-ratio:1920 / 53; }
 .horizontal-caption-picture .subs { z-index:2; }
 .stage.horizontal-caption-stage:fullscreen > .horizontal-caption-picture { width:min(100vw, calc((100dvh - 5vw) * 16 / 9)); }
 .stage.horizontal-caption-stage:fullscreen > .horizontal-caption-band { width:min(100vw, calc((100dvh - 5vw) * 16 / 9)); }

@@ -134,6 +134,8 @@ def finish_outputs(w, policy, manifest, pending_outputs, parallel=True):
   if platform == 'bilibili':
    from workflow.media import check_hires
    check_hires(p)
+   from workflow.media import check_no_letterbox
+   check_no_letterbox(p,duration)
   assert (v['width'],v['height'],v['avg_frame_rate'],v['codec_name'])==(*size,'60/1','hevc')
   assert abs(float(v['duration'])-duration)<.035 and abs(float(a['duration'])-duration)<.04
   checks.append({'platform':platform,'specifications':'passed','audio_codec':a['codec_name'],'frames':v['nb_frames']})
