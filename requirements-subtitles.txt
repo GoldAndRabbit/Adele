@@ -1,0 +1,18 @@
+# Second Mac subtitle runtime: install into subtitle-worker/venv once.
+# Keep the GPU separator and alignment/translation dependencies in one runtime.
+-r requirements-sep.txt
+# MMS_FA/forced_align are required by the existing timing engine.
+torch==2.8.0
+torchaudio==2.8.0
+numpy<2
+pysubs2
+openai
+pyworld
+rapidfuzz
+pykakasi
+regex
+opencv-python-headless==4.11.0.86
+python-dotenv
+psutil
+pillow
+requests

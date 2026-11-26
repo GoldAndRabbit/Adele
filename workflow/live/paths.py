@@ -3,6 +3,8 @@
 
 import json
 import re
+from copy import deepcopy
+from functools import lru_cache
 import unicodedata
 from pathlib import Path
 
@@ -20,9 +22,22 @@ def slugify(text, n=32):
     return s[:n].rstrip("_") or "song"
 
 
+@lru_cache(maxsize=8192)
+def _load_json(path, modified, size, inode):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def read_json(path, default=None):
+    """按 mtime/大小/inode 缓存解析结果：工作区在外接盘上，重复读几千个小 JSON 很慢。
+    write_json 是临时文件改名，写入后 inode 必变，缓存一定失效。返回副本，调用方可随意改。"""
     path = Path(path)
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+    try:
+        version = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return default
+    if version.st_size > 256 * 1024:  # 大文件（对齐/逐字时间）直接读，不占常驻缓存
+        return json.loads(path.read_text(encoding="utf-8"))
+    return deepcopy(_load_json(str(path), version.st_mtime_ns, version.st_size, version.st_ino))
 
 
 def write_json(path, data):
@@ -37,8 +52,20 @@ def write_json(path, data):
         handle.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     try:
         tmp.replace(path)
+        if path.name in REVIEW_INDEX_FILES:
+            try:
+                REVIEW_REVISION.touch()
+            except OSError:
+                pass  # A review notification must not interrupt a media job.
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# The review server watches this small local file, never the media tree.
+REVIEW_REVISION = ROOT / "work" / ".review-library-revision"
+REVIEW_INDEX_FILES = {"concert.json", "setlist.json", "browser_previews.json",
+                      "vertical_source.json", "delivery_bundle.json", "variants.json",
+                      "masters.json", "workflow_status.json"}
 
 
 class Concert:

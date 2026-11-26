@@ -19,13 +19,63 @@ from workflow.reviewed_cover import digest, publish, verify_release
 from workflow.runtime import HostPool
 
 
-def reusable_stage(base, slug, name, reviews):
+def matches_interval(manifest, interval):
+    if interval is None:
+        return True
+    at = read_json(manifest, {}).get('source_time')
+    return isinstance(at, (int, float)) and interval[0] <= at < interval[1]
+
+
+def reusable_stage(base, slug, name, reviews, interval=None):
     rejected = {r['review_hash'] for r in reviews.values() if r.get('status') == 'rejected'}
-    candidates = sorted((base/slug/name).glob('*/attempt-*/cover-review/stage.json'),
+    candidates = sorted([*(base/slug/name).glob('*/attempt-*/cover-review/stage.json'),
+                         *(base/slug/name).glob('*/attempt-*/cover-layout-*/stage.json')],
                         key=lambda p:p.stat().st_mtime, reverse=True)
     return next((p.parent for p in candidates
-                 if (p.parent/'art.png').is_file() and digest(p) not in rejected
+                 if (p.parent/'art.png').is_file() and matches_interval(p, interval) and digest(p) not in rejected
+                 and not read_json(p, {}).get('framing', {}).get('photo_above_caption')
                  and read_json(p.parent/'visual-review.json', {}).get('status') != 'rejected'), None)
+
+
+def repair_layout_stage(base, slug, name, interval=None):
+    """Reuse a verified good mother when only typography failed review.
+
+    This bounded single-line alternative changes neither source nor framing.
+    It still requires a fresh visual approval bound to the new four exports.
+    """
+    from workflow.cover_visual_review import CHECKS
+    from workflow.reviewed_cover import stage
+    candidates = sorted((base/slug/name).glob('*/attempt-*/cover-review/stage.json'),
+                        key=lambda p:p.stat().st_mtime, reverse=True)
+    for manifest in candidates:
+        if not matches_interval(manifest, interval):
+            continue
+        directory=manifest.parent;record=read_json(directory/'visual-review.json',{})
+        checks=record.get('result',{}).get('checks',{})
+        if (record.get('status')!='rejected' or record.get('review_hash')!=digest(manifest)
+                or checks.get('titles_and_brand_clear') is not False
+                or not all(checks.get(k) is True for k in CHECKS if k!='titles_and_brand_clear')):
+            continue
+        original=read_json(manifest)
+        if original.get('framing',{}).get('single_line_title'):
+            continue
+        if not original.get('files') or any(not Path(p).is_file() or digest(Path(p))!=sha
+                for p,sha in original['files'].items()):
+            continue
+        repaired=directory.parent/('cover-layout-'+digest(manifest)[:12])
+        if (repaired/'visual-review.json').exists() and read_json(repaired/'visual-review.json',{}).get('status')=='rejected':
+            continue
+        if not (repaired/'stage.json').exists():
+            repaired.mkdir(parents=True,exist_ok=True)
+            request=dict(slug=slug,name=name,mode='oil',raw=original['raw'],input=original['input'],
+                art=str(directory/'art.png'),source_time=original['source_time'],metadata=original['master'],
+                framing={**original['framing'],'single_line_title':True},reuse_master_bytes=True,
+                **({k: original[k] for k in ('expected_active_review_hash',) if k in original}))
+            if original['master'].get('cover_copy') is not None:
+                request['copy']=original['master']['cover_copy']
+            write_json(repaired/'request.json',request);stage(repaired/'request.json',repaired)
+        return repaired
+    return None
 
 
 def release_reviewed(directory, reviews, url):
@@ -87,6 +137,13 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                 # the new source, AI artwork and four crops pass review.
                 completed = (status.get(key, {}).get('status') == 'released_verified'
                              and active and status[key].get('review_hash') == active[0]['review_hash'])
+                from workflow.ai_cover import confirmed_cover_copy
+                expected_credit = confirmed_cover_copy(c, item)
+                if active and (not replace_existing or completed) and active[0].get("cover_copy") != expected_credit:
+                    from workflow.cover_relayout import update_active_credit
+                    result = update_active_credit(c, item, expected_credit, dict(auto_review=auto_review, url=url), already_locked=True)
+                    update(key, status="released_verified" if result["status"]=="ready" else "awaiting_visual_review")
+                    return
                 if active and (not replace_existing or completed):
                     record=read_json(directory/'visual-review.json',{}).get(key,{})
                     if record.get('stage') and record.get('review_hash')==active[0]['review_hash']:
@@ -100,6 +157,11 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                         update(key,status='released')
                     return
                 reviews = read_json(directory/'visual-review.json', {})
+                from workflow.reviewed_cover import cover_source_policy
+                interval = cover_source_policy(c, item)['slice']
+                previous_stage = reviews.get(key, {}).get('stage')
+                if previous_stage and not matches_interval(Path(previous_stage)/'stage.json', interval):
+                    reviews.pop(key)
                 if replace_existing:
                     # Resume this request's staged revision only. Historical
                     # approved art must not satisfy a request to reselect.
@@ -109,14 +171,57 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                               and (candidate/'stage.json').is_file()
                               and record.get('review_hash') == digest(candidate/'stage.json') else None)
                 else:
-                    staged = reusable_stage(ROOT/'work/fibo-batch', c.slug, item['name'], reviews)
+                    staged = reusable_stage(ROOT/'work/fibo-batch', c.slug, item['name'], reviews, interval)
+                # A rejected painting may invent anatomy or stage props. Reuse the
+                # reviewed source geometry and the painting's palette, then request
+                # a fresh review of both final crops before publishing anything.
+                record = reviews.get(key, {})
+                if not staged and auto_review and record.get('status') == 'rejected' and record.get('stage'):
+                    previous = Path(record['stage'])
+                    manifest = read_json(previous/'stage.json', {})
+                    checks = record.get('result', {}).get('checks', {})
+                    if (manifest and record.get('review_hash') == digest(previous/'stage.json')
+                            and manifest['master'].get('artwork_method') == 'full_ai'
+                            and any(checks.get(k) is False for k in ('same_people_and_objects', 'natural_face_and_hands'))):
+                        from workflow.reviewed_cover import stage
+                        repairing_active = active and active[0].get('review_hash') == record['review_hash']
+                        repaired = previous.parent/('cover-layout-faithful-' + record['review_hash'][:12])
+                        if repairing_active:
+                            repaired = repaired.with_name(repaired.name + '-released')
+                        repaired.mkdir(exist_ok=True)
+                        request = dict(slug=c.slug, name=item['name'], raw=manifest['raw'],
+                            input=manifest['input'], palette=str(previous/'art.png'),
+                            metadata={'model': manifest['master'].get('model') or '原帧保真调色'},
+                            source_time=manifest['source_time'], copy=expected_credit,
+                            framing={**manifest['framing'], 'single_line_title':True},
+                            **({k: manifest[k] for k in ('expected_active_review_hash',) if k in manifest}))
+                        if repairing_active:
+                            request['expected_active_review_hash'] = record['review_hash']
+                        if not (repaired/'stage.json').exists():
+                            write_json(repaired/'request.json', request)
+                            stage(repaired/'request.json', repaired)
+                        if read_json(repaired/'visual-review.json', {}).get('status') != 'rejected':
+                            staged = repaired
+                if not staged and auto_review and not replace_existing:
+                    staged = repair_layout_stage(ROOT/'work/fibo-batch', c.slug, item['name'], interval)
+                    if staged:
+                        update(key,status='repairing_layout_only',host=host,stage=str(staged))
+                # An internally contradictory vision response does not mean the
+                # artwork is wrong. Recheck that exact hash before repainting.
+                from workflow.cover_visual_review import needs_clarification, REVIEW_POLICY
+                record = reviews.get(key, {})
+                candidate = Path(record['stage']) if record.get('stage') else None
+                if (not staged and auto_review and candidate and (candidate/'stage.json').is_file()
+                        and record.get('review_hash') == digest(candidate/'stage.json')
+                        and needs_clarification(record.get('result', {}))):
+                    staged = candidate
                 if not staged:
                     plan = read_json(c.dir/'fibo-cover-plan.json', {})
                     if replace_existing and 'replacement_source_time' not in status.get(key, {}):
                         update(key, replacement_source_time=plan.get(item['name'], {}).get('source_time'))
-                    if replace_existing or (reselect_rejected and (item['name'] not in plan
+                    if not plan.get(item['name'], {}).get('reference_lock') and (replace_existing or (reselect_rejected and (item['name'] not in plan
                             or reviews.get(key, {}).get('status') == 'rejected'
-                            or status.get(key, {}).get('status') == 'needs_repair')):
+                            or status.get(key, {}).get('status') == 'needs_repair'))):
                         from workflow.fibo_reference import reselect
                         update(key, status='selecting_reference', host=host)
                         original = status.get(key, {}).get('replacement_source_time')
@@ -129,10 +234,64 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                     result = generate_one(c, item, plan[item['name']], ROOT/'work/fibo-batch'/c.slug,
                                           model, worker=worker, replace_existing=replace_existing)
                     staged = Path(result['stage'])
-                if auto_review and reviews.get(key, {}).get('review_hash') != digest(staged/'stage.json'):
+                # Reused, unpublished artwork may predate the approved credit.
+                # Restage the same image and framing before binding a new review.
+                from workflow.ai_cover import confirmed_cover_copy
+                from workflow.reviewed_cover import stage
+                from workflow.templates import relayout_cover_text
+                import hashlib
+                import json
+                credit = confirmed_cover_copy(c, item)
+                manifest = read_json(staged/'stage.json')
+                # Older repair stages put a filename (or null) in the revision-hash
+                # field. Restage only when this request pins the active revision.
+                if (active and directory.parent.name == 'replacements'
+                        and directory.name == active[0]['review_hash']
+                        and manifest.get('expected_active') == active[0]['file']
+                        and 'expected_active_review_hash' in manifest
+                        and manifest['expected_active_review_hash'] in (None, active[0]['file'])):
+                    request = read_json(staged/'request.json')
+                    request['expected_active_review_hash'] = directory.name
+                    revised = staged.parent / ('cover-layout-revision-' + digest(staged/'stage.json')[:12])
+                    revised.mkdir(exist_ok=True)
+                    write_json(revised/'request.json', request)
+                    stage(revised/'request.json', revised)
+                    staged = revised
+                    manifest = read_json(staged/'stage.json')
+                from workflow.templates import BILI_COVER_SIZES
+                old_formats = {(v['platform'],v['ratio']) for v in manifest.get('variants', [])}
+                if credit and (manifest['master'].get('cover_copy') != credit or
+                               (old_formats and old_formats != set(BILI_COVER_SIZES))):
+                    relayout_cover_text(credit)
+                    token = hashlib.sha256(json.dumps(credit, sort_keys=True).encode()).hexdigest()[:12]
+                    revised = staged.parent / ('cover-layout-' + digest(staged/'stage.json')[:12] + '-bili-' + token)
+                    if not (revised/'stage.json').is_file():
+                        revised.mkdir(parents=True, exist_ok=True)
+                        request = dict(slug=c.slug, name=item['name'], mode='oil',
+                                       raw=manifest['raw'], input=manifest['input'], art=str(staged/'art.png'),
+                                       source_time=manifest['source_time'], metadata=manifest['master'],
+                                       framing=manifest['framing'], reuse_master_bytes=True, copy=credit,
+                                       **({k: manifest[k] for k in ('expected_active_review_hash',) if k in manifest}))
+                        write_json(revised/'request.json', request)
+                        stage(revised/'request.json', revised)
+                    staged = revised
+                if auto_review and (reviews.get(key, {}).get('review_hash') != digest(staged/'stage.json')
+                        or reviews.get(key, {}).get('review_policy') != REVIEW_POLICY
+                        or needs_clarification(reviews.get(key, {}).get('result', {}))):
                     from workflow.cover_visual_review import review
                     update(key, status='visual_review', host=host, stage=str(staged))
-                    record = review(staged)
+                    try:
+                        record = review(staged)
+                    except RuntimeError as exc:
+                        if 'DataInspectionFailed' not in str(exc):
+                            raise
+                        from workflow.fibo_reference import reselect
+                        spec = reselect(c, item, excluded_times=[manifest['source_time']])
+                        result = generate_one(c, item, spec, ROOT/'work/fibo-batch'/c.slug,
+                                              model, worker=worker, replace_existing=True)
+                        staged = Path(result['stage'])
+                        update(key, status='visual_review', host=host, stage=str(staged))
+                        record = review(staged)
                     with (directory/'.visual-review.lock').open('a') as review_lock:
                         fcntl.flock(review_lock, fcntl.LOCK_EX)
                         reviews = read_json(directory/'visual-review.json', {})

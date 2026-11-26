@@ -1,15 +1,14 @@
 """Deterministic Bilibili title, independent from Douyin metadata."""
 import re
 
-from workflow.templates import BILI_KEYWORDS, TITLE_MAX, ordered_bili_fields
+from workflow.templates import BILI_KEYWORDS, BILI_TITLE_DROP_ORDER, TITLE_MAX, ordered_bili_fields
 
 if __package__:
     from .artist_nicknames import artist_nicknames
 else:
     from artist_nicknames import artist_nicknames
 
-VERSION = 'ordered-space-fields-event-required-20261116'
-
+VERSION = 'nickname-artist-song-event-pair-20261125'
 
 def event_in_title(title, event):
     """Recognize the same event with the year before or after its name."""
@@ -40,7 +39,13 @@ def posting_artist(song, info):
 
 
 def build_title(artist_zh, artist_en, song, song_zh, event_zh, event_en, subs=None, *, year=None, nicknames=None, limit=TITLE_MAX):
-    """Fit whole fields while preserving the performance's identity."""
+    """Fit whole fields while preserving the performance's identity.
+
+    Field order is templates.BILI_TITLE_FIELDS. Keywords have the lowest priority: all fields are kept when they
+    fit by themselves and keywords only use the remaining room. When the fields alone are too long they are
+    dropped as whole items in templates.BILI_TITLE_DROP_ORDER, never the English song, the English artist, one
+    event or one Chinese artist reference.
+    """
     def clean(value):
         return re.sub(r"\s+", " ", str(value or "")).strip()
     english_artist = clean(artist_en)
@@ -77,30 +82,40 @@ def build_title(artist_zh, artist_en, song, song_zh, event_zh, event_en, subs=No
             and re.search(r"[\u3400-\u9fff]", chinese_artist)):
         chinese_artist = re.sub(r'(?<!\S)' + re.escape(primary_english) + r'(?=\s|等?$)', '', chinese_artist, flags=re.I).strip()
         chinese_artist = re.sub(r'\s+等$', '等', chinese_artist)
-    aliases = [name for name in artist_nicknames(english_artist, nicknames)
-               if name not in chinese_artist and name not in english_artist]
-    events = list(dict.fromkeys(filter(None, [clean(event_en), clean(event_zh)])))
+    # The nickname and the formal Chinese name are separate fields, so a nickname contained in the Chinese name
+    # (嘎嘎 / 嘎嘎小姐) stays; only an identical string is a duplicate.
+    aliases = list(dict.fromkeys(artist_nicknames(english_artist, nicknames)))
+    aliases = [name for name in aliases if name != chinese_artist.removesuffix('等') and name not in english_artist]
+    en, zh = clean(event_en), clean(event_zh)
+    if en.casefold() == zh.casefold():
+        zh = ''
     # A full-show title can already identify the event, e.g. the Chinese
     # Super Bowl title. It need not be appended a second time.
-    represented = any(event_in_title(track, event) or event_in_title(translated, event) for event in events)
-    event = '' if represented else (events[0] if events else '')
+    if any(event_in_title(track, e) or event_in_title(translated, e) for e in (en, zh) if e):
+        en = zh = ''
+    dropped = set()
+
     def fields():
-        return ordered_bili_fields(artist_zh=chinese_artist, song=track, nicknames=aliases,
-                                   artist_en=english_artist, song_zh=translated, event=event)
+        return ordered_bili_fields(
+            nicknames=[] if 'nicknames' in dropped else aliases, artist_en=english_artist,
+            artist_zh='' if 'artist_zh' in dropped else chinese_artist, song=track,
+            song_zh='' if 'song_zh' in dropped else translated,
+            event_en='' if 'event_en' in dropped else en, event_zh=zh)
     keywords = list(BILI_KEYWORDS)
     if limit is not None:
-        lead = " ".join(filter(None, [chinese_artist, track]))
+        lead = " ".join(filter(None, [english_artist, track]))
         if len(lead) > limit:
             raise ValueError("完整歌手署名与首曲歌名超过标题字数限制，请先整理署名")
-        # Generic keywords yield first. Then drop nicknames, use an existing
-        # shorter event label, and finally omit the translated song as a whole.
-        # Never erase the concert/program just to satisfy the character limit.
-        while aliases and len(' '.join(fields())) > limit:
-            aliases.pop()
-        if event and len(' '.join(fields())) > limit:
-            event = min(events, key=len)
-        if len(' '.join(fields())) > limit and not represented:
-            translated = ''
+        # Whole fields, in BILI_TITLE_DROP_ORDER, each only while it is still redundant: the Chinese artist name
+        # only when a nickname remains, the English event only when a Chinese event remains. Never erase the
+        # concert/program just to satisfy the character limit.
+        can_drop = {'artist_zh': lambda: bool(aliases and chinese_artist),
+                    'event_en': lambda: bool(zh and en),
+                    'song_zh': lambda: bool(translated),
+                    'nicknames': lambda: bool(aliases and chinese_artist and 'artist_zh' not in dropped)}
+        for name in BILI_TITLE_DROP_ORDER:
+            if len(' '.join(fields())) > limit and can_drop[name]():
+                dropped.add(name)
         if len(' '.join(fields())) > limit:
             raise ValueError('完整歌手、歌名与演出信息超过80字符，请提供经核对的演出简称或人工标题')
         while keywords and len(' '.join(fields() + keywords)) > limit:
@@ -159,16 +174,37 @@ def for_post(directory, post, *, limit=TITLE_MAX):
     if "阿森纳队歌" in (song.get('title_song') or "") and "阿森纳队歌" not in (track or ""):
         track = (track or "") + " 阿森纳队歌"
     artist_zh, artist_en = posting_artist(song, info)
-    if (not re.search(r'[\u3400-\u9fff]', song.get('artist_zh') or '')
-            and re.search(r'[\u3400-\u9fff]', translated_info.get('artist_zh') or '')):
-        artist_zh = translated_info.get('artist_zh') or artist_zh
+    from workflow.artist_credit import resolved_chinese_artist
+    artist_zh = resolved_chinese_artist(directory, artist_en, info.get('artist') or song.get('artist'), artist_zh)
     if track and " / " in track and translation.is_file():
         artist_zh = translated_info.get('artist_zh') or artist_zh
+    event_en, event_zh = title_events(info, perf)
     return build_title(artist_zh, artist_en,
                        track, chosen or song.get('title_zh'),
-                       info.get('title_zh') or perf.get('event_zh') or perf.get('event'),
-                       perf['event_en_short'] if 'event_en_short' in perf else (info.get('title_en_short') or info.get('title_en') or perf.get('event_en')), year=perf.get('date') or info.get('date'),
+                       event_zh, event_en, year=perf.get('date') or info.get('date'),
                        nicknames=song.get('nicknames_zh'), limit=limit)
+
+
+def title_events(info, perf):
+    """(英文演出信息, 中文演出信息)。人工登记的优先：concert.json 的 bili_title_event_en / bili_title_event_zh
+    （旧的单个 bili_title_event 按有没有汉字归到中文或英文）；其次英文取 title_en_short / title_en，
+    中文取封面确认的演出简称 cover_copy.event_short / cover_event_short。两边都没有时才退回 title_zh。"""
+    cjk = lambda text: bool(re.search(r'[\u3400-\u9fff]', text or ''))
+    legacy = info.get('bili_title_event') or ''
+    cover = (info.get('cover_copy') or {}).get('event_short') or info.get('cover_event_short')
+    if info.get('bili_title_use_cover_event'):
+        cover = (info.get('cover_copy') or {}).get('event_short')
+        if not cover:
+            raise ValueError('B站标题缺少已确认的封面演出简称')
+    event_en = (info.get('bili_title_event_en') or (legacy if legacy and not cjk(legacy) else '')
+                or (perf['event_en_short'] if 'event_en_short' in perf else
+                    (info.get('title_en_short') or info.get('title_en') or perf.get('event_en'))) or '')
+    event_zh = (info.get('bili_title_event_zh') or (legacy if cjk(legacy) else '') or cover
+                or perf.get('event_zh') or '')
+    if not event_en and not event_zh:
+        event_zh = info.get('title_zh') or perf.get('event') or ''
+    return event_en, event_zh
+
 
 def apply_submission_names(page, directory, post, *, title_override=None):
     """Apply the song's structured names to a new or previously reviewed document."""

@@ -13,6 +13,18 @@ from workflow.live.paths import write_json
 
 
 class ReviewedCoverTests(unittest.TestCase):
+    def test_cover_cannot_add_a_caption_panel_or_padding(self):
+        frame = Image.new('RGB', (160, 90), '#242c40')
+        with self.assertRaisesRegex(ValueError, '禁止使用纯色文字底板'):
+            compose_crop(frame, (120, 90), dict(focus=[.5, .3], photo_above_caption=['4x3']))
+        with self.assertRaisesRegex(ValueError, '无法满版容纳'):
+            compose_crop(frame, (120, 90), dict(focus=[.5, .3], span=[.05, .95]))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_json(root/'stage.json', {'framing': {'photo_above_caption': ['4x3']}, 'files': {}})
+            with self.assertRaisesRegex(ValueError, '禁止使用纯色文字底板'):
+                publish(root, digest(root/'stage.json'))
+
     def test_portrait_uses_full_height_source_around_reviewed_lead(self):
         frame = Image.new('RGB', (160, 90), '#242c40')
         draw = ImageDraw.Draw(frame)
@@ -46,6 +58,38 @@ class ReviewedCoverTests(unittest.TestCase):
                        {'song': {'reference_lock': {'source_time': 99}}})
             with self.assertRaisesRegex(ValueError, 'explicitly reviewed reference'):
                 reselect(concert, {'name': 'song'})
+
+    def test_reference_ranking_and_final_pick_use_distinct_output_formats(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            concert = Mock(slug='concert', dir=root)
+            concert.song_dir.return_value = root/'song'
+            item = {'name': 'song', 'title': 'Song', 'artist': 'Taylor Swift'}
+            selection = root/'work/fibo-batch/concert/selection/song'
+            selection.mkdir(parents=True)
+            frame = selection/'frame.jpg'
+            Image.new('RGB', (30, 20)).save(frame)
+            write_json(selection/'times.json', [[str(frame), 4], [str(frame), 8], [str(frame), 11]])
+            write_json(root/'vertical_source.json', {'songs': {'song': {'source': 'video.mp4', 'slice': [0, 15]}}})
+
+            def select(system, prompt, images, *, label):
+                if label == '全曲封面候选比较':
+                    self.assertIn('"ranked"', prompt)
+                    self.assertNotIn('"index"', prompt)
+                    self.assertTrue(images[0][0].endswith('0, 1, 2'))
+                    return {'ranked': [2, 1, 99]}
+                self.assertIn('"index"', prompt)
+                self.assertNotIn('"ranked"', prompt)
+                self.assertEqual([x[0].split(',')[0] for x in images], ['index=2', 'index=1'])
+                return {'index': 1, 'lead_x': .5, 'scene_note': 'Singer at the microphone'}
+
+            with patch('workflow.fibo_reference.ROOT', root), \
+                 patch('workflow.fibo_dense_samples.refine'), \
+                 patch('workflow.sources.ensure_selection', return_value={'slice': [0, 15]}), \
+                 patch('workflow.fibo_identity.add_identity_detail', side_effect=lambda _c, _i, spec: spec), \
+                 patch('workflow.fibo_reference.vision_json', side_effect=select):
+                reference = reselect(concert, item)
+            self.assertEqual(reference['source_time'], 8)
 
     def test_changed_reference_must_not_start_inference(self):
         with tempfile.TemporaryDirectory() as folder:

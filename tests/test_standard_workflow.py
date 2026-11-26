@@ -51,6 +51,27 @@ class StandardWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipeline.selected_stages("delivery", "subtitles")
 
+    def test_confirmed_cover_and_delivery_overlap_on_separate_macs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            concert = self.concert(root)
+            task = root / "jobs" / "one" / "task.json"
+            task.parent.mkdir(parents=True)
+            write_json(task, dict(concert="show", song="one", stages=["covers", "delivery"],
+                                  options=dict(remote="peer", confirmed=True)))
+            barrier = threading.Barrier(2)
+            seen = {}
+            def perform(stage, concert, item, options, host):
+                seen[stage] = host
+                barrier.wait(timeout=5)
+            with patch.object(pipeline, "Concert", return_value=concert), patch.object(
+                    pipeline, "HostPool", return_value=HostPool(cache=root)), patch.object(
+                    pipeline, "existing_workers", return_value={}), patch.object(pipeline, "perform", perform):
+                record = pipeline.worker(task, "local")
+            self.assertEqual(seen, {"covers": "local", "delivery": "peer"})
+            self.assertEqual(record["status"], "ready")
+            self.assertEqual(record["stages"]["delivery"]["host"], "peer")
+
     def test_both_macs_dynamically_claim_songs_without_static_partition(self):
         with tempfile.TemporaryDirectory() as tmp:
             first = threading.Event()
@@ -99,6 +120,41 @@ class StandardWorkflowTests(unittest.TestCase):
             self.assertFalse(pending)
             self.assertEqual([row["status"] for row in results], ["failed", "ready"])
 
+    def test_new_jobs_are_discovered_between_songs_without_duplicate_claims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+            def refresh():
+                return [0, 1, 2, 3] if seen else [0, 1]
+            results, pending = HostPool(cache=tmp).run([0, 1], lambda job, host: seen.append(job),
+                                                      refresh=refresh, identity=lambda job: job)
+            self.assertEqual(seen, [0, 1, 2, 3])
+            self.assertEqual(len(results), 4)
+            self.assertFalse(pending)
+
+    def test_requested_retry_runs_once_at_tail_and_final_success_replaces_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+            def execute(job, host):
+                seen.append(job)
+                if job == 1 and seen.count(1) == 1:
+                    raise ValueError('temporary lyric lookup failure')
+            results, pending = HostPool(cache=tmp).run([1, 2], execute, identity=lambda job: job, retries=1)
+            self.assertEqual(seen, [1, 2, 1])
+            self.assertEqual([row['status'] for row in results], ['ready', 'ready'])
+            self.assertEqual(results[0]['attempt'], 2)
+            self.assertFalse(pending)
+
+    def test_requested_retry_never_loops_on_a_persistent_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+            def execute(job, host):
+                seen.append(job)
+                raise ValueError('bad source')
+            results, pending = HostPool(cache=tmp).run([1], execute, identity=lambda job: job, retries=1)
+            self.assertEqual(seen, [1, 1])
+            self.assertEqual(results[0]['status'], 'failed')
+            self.assertFalse(pending)
+
     def test_another_pool_cannot_use_an_owned_machine(self):
         import hashlib
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,6 +163,35 @@ class StandardWorkflowTests(unittest.TestCase):
                 results, pending = HostPool(cache=tmp).run(["song"], lambda *args: self.fail("duplicate host"))
             self.assertEqual(results, [])
             self.assertEqual(pending, ["song"])
+
+    def test_cpu_cover_layout_can_continue_while_heavy_local_slot_is_owned(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(pipeline, 'ROOT', root), patch.object(pipeline, 'CACHE', root/'cache'):
+                heavy_dispatch, heavy_cache = pipeline.execution_resources({})
+                light_dispatch, light_cache = pipeline.execution_resources({'relayout_covers':True})
+                self.assertNotEqual(heavy_dispatch, light_dispatch)
+                self.assertIsNone(heavy_cache)
+                slot = root/'cache/host-slots'/(hashlib.sha256(b'local').hexdigest()[:24]+'.lock')
+                with locked(slot), locked(heavy_dispatch):
+                    with locked(light_dispatch):
+                        results, pending = HostPool(cache=light_cache).run(['layout'], lambda *args: 'done')
+                self.assertFalse(pending)
+                self.assertEqual(results[0]['value'], 'done')
+
+    def test_worker_adoption_separates_light_cover_jobs_from_heavy_jobs(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);heavy=root/'heavy.json';light=root/'light.json'
+            write_json(heavy,{'options':{}})
+            write_json(light,{'options':{'relayout_covers':True}})
+            def proc(task):
+                return SimpleNamespace(info={'cmdline':['python','-m','workflow.live','worker',str(task),'--host','local']},cwd=lambda:str(root))
+            heavy_process,light_process=proc(heavy),proc(light)
+            with patch.object(pipeline,'ROOT',root),patch.object(pipeline.psutil,'process_iter',return_value=[heavy_process,light_process]):
+                self.assertEqual(pipeline.existing_workers(),{'local':heavy_process})
+                self.assertEqual(pipeline.existing_workers(lightweight=True),{'local':light_process})
 
     def test_source_selection_is_shared_and_explicit_offline_source_never_falls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,13 +227,30 @@ class StandardWorkflowTests(unittest.TestCase):
             export.assert_called_once()
             render.assert_not_called()
 
+    def test_delivery_rebuild_reaches_input_fingerprint_instead_of_existence_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            concert = self.concert(tmp)
+            options = {'confirmed': True, 'force': True, 'platforms': ['bilibili']}
+            config = {'projects': [{'concert': 'show', 'songs': ['one']}]}
+            with patch.object(pipeline, 'Concert', return_value=concert), patch.object(
+                    pipeline, 'products_ready', return_value=True):
+                jobs, _ = pipeline.batch_tasks(config, Path(tmp), ['delivery'], options)
+            self.assertEqual([job['song'] for job in jobs], ['one'])
+            with patch('workflow.delivery_config.products_ready', return_value=True), patch(
+                    'workflow.delivery_bundle.write_bundle') as export, patch('workflow.delivery.run') as producer:
+                stages.delivery(concert, concert.item('one'), options, 'local')
+            producer.assert_called_once()
+            self.assertEqual(producer.call_args.kwargs['platforms'], ['bilibili'])
+            export.assert_not_called()
+
     def test_worker_records_stage_timings_and_stops_at_pending_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             concert = self.concert(tmp)
             task = Path(tmp) / "task.json"
             write_json(task, {"concert": "show", "song": "one", "stages": ["covers", "delivery"], "options": {}})
             with patch.object(pipeline, "Concert", return_value=concert), patch.object(
-                    pipeline, "perform", return_value={"status": "waiting_for_review"}) as perform:
+                    pipeline, "perform", return_value={"status": "waiting_for_review"}) as perform, \
+                    patch("workflow.delivery.Remote"):
                 row = pipeline.worker(task, "second")
             self.assertEqual(row["status"], "waiting_for_review")
             self.assertEqual(row["host"], "second")
@@ -239,8 +341,8 @@ class StandardWorkflowTests(unittest.TestCase):
             directory = concert.song_dir(concert.item("one"))
             body = {"song": "歌曲正文。" * 125, "performance": "演出正文。" * 125, "lyrics": "意象正文。" * 125}
             write_json(directory / "post_draft.json", {"title": "confirmed", "intro": body, "tags": ["one"]})
-            tags = [f"相关标签{n}" for n in range(12)]
-            with patch("workflow.make_meta.generate_tags", return_value=tags), patch(
+            tags = ["one"]
+            with patch(
                     "workflow.make_meta.generate_intro", side_effect=AssertionError("rewrote intro")), patch(
                     "workflow.live.package.post_title", return_value="confirmed"):
                 draft_meta(concert, concert.item("one"), {}, SimpleNamespace(force=False))
@@ -248,10 +350,45 @@ class StandardWorkflowTests(unittest.TestCase):
             self.assertEqual(draft["intro"], body)
             self.assertEqual(draft["tags"], tags)
 
+    def test_single_mv_copy_uses_its_source_without_inventing_a_concert_position(self):
+        from workflow.live.package import draft_meta
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            concert = self.concert(tmp)
+            write_json(concert.info, {'input_kind': 'single', 'artist': 'Artist', 'title': '官方MV'})
+            (concert.dir / 'download').mkdir()
+            write_json(concert.dir / 'download/meta.json', {'title': 'Song (Official Video)',
+                'channel': 'Artist', 'upload_date': '20261117', 'description': 'Official source information'})
+            generated = {'song_title': 'one', 'artist_en': 'Artist', 'intro_song': '歌曲。',
+                         'intro_performance': '画面。', 'intro_lyrics': '意象。',
+                         'tags': [f'标签{i}' for i in range(12)]}
+            with patch('workflow.make_meta.stage_notes', return_value={}), \
+                    patch('workflow.make_meta.media_material', return_value=''), \
+                    patch('workflow.make_meta.lyrics_material', return_value={}), \
+                    patch('workflow.make_meta.generate_intro', return_value=generated) as generate, \
+                    patch('workflow.live.package.post_title', return_value='Title'):
+                draft_meta(concert, concert.item('one'), {'start': 0, 'end': 10}, SimpleNamespace(force=False))
+            prompt = generate.call_args.args[0]
+            self.assertIn('单曲视频，可能是MV或单次现场', prompt)
+            self.assertIn('Official source information', prompt)
+            self.assertIn('20261117', prompt)
+            self.assertNotIn('本场第几首', prompt)
+            self.assertNotIn('整场演唱会中的一首', prompt)
+
+    def test_title_stage_artist_credit_is_shared_and_does_not_replace_manual_or_guest_names(self):
+        from workflow.artist_credit import resolved_chinese_artist
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp); write_json(d / 'title_translation.json', {'artist_zh': '艾希'})
+            self.assertEqual(resolved_chinese_artist(d, 'Ashe', 'Ashe', 'Ashe'), '艾希')
+            self.assertEqual(resolved_chinese_artist(d, 'Ashe', 'Ashe', '人工署名'), '人工署名')
+            self.assertEqual(resolved_chinese_artist(d, 'Guest', 'Ashe', 'Guest'), 'Guest')
+
     def test_selected_cover_does_not_require_other_songs_reference_plans(self):
         with tempfile.TemporaryDirectory() as tmp:
             concert = self.concert(tmp)
             write_json(concert.dir / "fibo-cover-plan.json", {"one": {"reference": "one.jpg"}})
+            write_json(concert.song_dir(concert.item("one")) / "song.json",
+                       {"slice": [0, 10], "cover_copy": {"artists": ["Artist"], "nickname": "歌手", "event_short": "现场"}})
             def cover(queue, *args, **kwargs):
                 self.assertEqual(read_json(queue), [{"slug": "show", "name": "one"}])
                 write_json(queue.parent / "dual-cover-status.json", {"show/one": {"status": "released"}})

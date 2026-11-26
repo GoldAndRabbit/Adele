@@ -2,7 +2,7 @@
 import hashlib
 from pathlib import Path
 
-from workflow.live.paths import read_json
+from workflow.live.paths import read_json, write_json
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,6 +46,24 @@ def receipt_matches(song, receipt):
 def current_receipt(song):
     receipt = read_json(Path(song) / "post/publish.json", {})
     return receipt if receipt_matches(song, receipt) else None
+
+
+def save_new_receipt(song, receipt):
+    """Save an acknowledged submission and hand its identity to the rating queue."""
+    from post_bili.rating_danmaku_queue import enqueue, wake
+
+    queued = False
+    try:
+        enqueue(receipt)
+        queued = True
+    except (OSError, ValueError):
+        print("评分弹幕入队失败，投稿回执继续保存", flush=True)
+    write_json(Path(song) / "post/publish.json", receipt)
+    if queued:
+        try:
+            wake()
+        except OSError:
+            print("评分弹幕任务已保存，后台执行器启动失败", flush=True)
 
 
 def archive_stale_receipt(song):

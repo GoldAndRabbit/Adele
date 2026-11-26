@@ -25,16 +25,23 @@ import argparse
 import os
 import json
 import re
+import random
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 BILIUP = ROOT / "bin" / "biliup"
 COOKIES = ROOT / "post_bili" / "cookies.json"
+POSTING_STATE = ROOT / "work" / "bili-posting" / "pacing.json"
+POSTING_INTERVAL = (480, 600)
+POSTING_GROUP_SIZE = 6
+POSTING_GROUP_REST = (780, 900)  # 每第 6 首之后，在组内间隔之上再多 5 分钟
+POSTING_RATE_LIMIT_REST = 1800
+POSTING_RATE_LIMIT_EXIT = 75
 
 # 每次投稿固定的选项（对应 B 站投稿页上的勾选项），要改默认就改这里；字段名是 B 站投稿接口的
 DEFAULTS = {
@@ -104,7 +111,7 @@ def from_page(j):
 
 # 标签固定格式：{歌手中文名} {歌手英文名} {演唱会名} + 下面这几个
 TAGS_FIXED = ["Billboard", "格莱美", "双语字幕"]
-from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX, TAG_MAX, TAG_LEN, INTRO_SECTIONS
+from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX, TAG_MAX, TAG_LEN, INTRO_SECTIONS, normalize_tags
 DTIME_MIN = 4 * 3600        # 定时发布至少在提交后 4 小时
 
 
@@ -188,12 +195,7 @@ def check_spec(video):
 
 
 def tags_of(names):
-    """标签：{歌手中文名} {歌手英文名} {演唱会名} + TAGS_FIXED；去重、去空；超过 20 字的 B 站不收，去掉并打印。"""
-    tags = list(dict.fromkeys(t.strip() for t in [*names, *TAGS_FIXED] if t and t.strip()))
-    long = [t for t in tags if len(t) > TAG_LEN]
-    if long:
-        print(f"注意：标签超过 {TAG_LEN} 字，去掉：{long}")
-    return [t for t in tags if t not in long][:TAG_MAX]
+    return normalize_tags([*names, *TAGS_FIXED])
 
 
 def dtime_of(at):
@@ -351,8 +353,37 @@ def show(d, f, spec, errors):
 
 
 def submit(d, fields, cmd):
+    """Serialize submissions and preserve the posting cadence across restarts."""
+    from workflow.live.paths import read_json, write_json
+    from workflow.runtime import locked
+
+    with locked(POSTING_STATE.with_suffix(".lock"), blocking=True):
+        state = read_json(POSTING_STATE, {})
+        if state.get("cooldown_until", 0) > time.time():
+            print("B 站投稿频率限制仍在冷却，保留队列。", file=sys.stderr, flush=True)
+            raise SystemExit(POSTING_RATE_LIMIT_EXIT)
+        while (wait := state.get("next_at", 0) - time.time()) > 0:
+            time.sleep(wait)
+
+        count = (state.get("group_progress", 0) + 1) % POSTING_GROUP_SIZE
+        interval = POSTING_INTERVAL if count else POSTING_GROUP_REST
+        gap = random.randint(*interval)
+        state = {"group_progress": count, "next_at": time.time() + gap}
+        write_json(POSTING_STATE, state)
+        try:
+            submit_video(d, fields, cmd)
+        except SystemExit as error:
+            if error.code == POSTING_RATE_LIMIT_EXIT:
+                state["cooldown_until"] = time.time() + POSTING_RATE_LIMIT_REST
+            raise
+        finally:
+            state["next_at"] = time.time() + gap
+            write_json(POSTING_STATE, state)
+
+
+def submit_video(d, fields, cmd):
     """跑 biliup，输出同时打到终端和 logs/publish_<时间>.log，抓稿件号写 post/publish.json。"""
-    from post_bili.receipt import video_identity
+    from post_bili.receipt import save_new_receipt, video_identity
     identity = video_identity(d, fields["video"])
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log = d / "logs" / f"publish_{stamp}.log"
@@ -370,10 +401,13 @@ def submit(d, fields, cmd):
     bvid = (re.findall(r"BV[0-9A-Za-z]{10}", text) or [None])[-1]
     aid = (re.findall(r"\baid\W{0,3}(?:Number\()?(\d+)", text) or [None])[-1]   # biliup 输出 "aid": Number(117493410567800)
     if p.returncode != 0 or not (bvid or aid):
+        if "投稿过于频繁" in text or re.search(r"ResponseData\s*\{\s*code:\s*(?:137022|601)\b", text):
+            print("B 站提示投稿过于频繁，暂停后续派工。", file=sys.stderr, flush=True)
+            raise SystemExit(POSTING_RATE_LIMIT_EXIT)
         sys.exit(f"未取得投稿回执，需核对平台后再决定重试（退出码 {p.returncode}），完整输出见 {path_label(log)}")
     rec = {"bvid": bvid, "aid": int(aid) if aid else None, "submitted_at": datetime.now().isoformat(timespec="seconds"),
            "log": path_label(log), **fields, "video_identity": identity}
-    (d / "post" / "publish.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
+    save_new_receipt(d, rec)
     print(f"已提交 {bvid or 'av' + str(aid)}，记录在 {path_label(d / 'post' / 'publish.json')}")
 
 

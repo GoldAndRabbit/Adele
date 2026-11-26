@@ -70,7 +70,8 @@ def _generate_one(concert, item, spec, base, model, worker=None, *, replace_exis
     check_group_reference(item, spec, reference)
     check_for_blink(source, spec, 'reference')
     prompt = spec.get('prompt_override') or concert_prompt(spec['scene_note'], bool(helmet_args))
-    policy = read_json(concert.dir / "vertical_source.json", {}).get("songs", {}).get(name, {})
+    from workflow.reviewed_cover import cover_source_policy
+    policy = cover_source_policy(concert, item)
     expect_live7 = spec.get("expect_live7", concert.slug == "grammys_2014" and policy.get("kind") == "ts")
     watermark_key = f"{CLEAN_VERSION}:{expect_live7}".encode()
     key = hashlib.sha256(reference + watermark_key + prompt.encode() + json.dumps(spec.get('logo_ellipse')).encode() + PROMPT_VERSION.encode() + model.name.encode()).hexdigest()[:16]
@@ -79,7 +80,7 @@ def _generate_one(concert, item, spec, base, model, worker=None, *, replace_exis
     if spec.get("logo_boxes"):
         key = hashlib.sha256((key + json.dumps(spec["logo_boxes"])).encode()).hexdigest()[:16]
     if worker:
-        key = hashlib.sha256((key + ':remote-fibo-q4-768x432').encode()).hexdigest()[:16]
+        key = hashlib.sha256((key + ':remote-fibo-q4-source-aspect-v2').encode()).hexdigest()[:16]
     if spec.get('face_reference'):
         identity = ai/spec['face_reference']
         key = hashlib.sha256(key.encode()+identity.read_bytes()+str(spec.get('reference_max_area',262144)).encode()+b'composition-detail-v1').hexdigest()[:16]

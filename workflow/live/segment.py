@@ -1,37 +1,52 @@
 # -*- coding: utf-8 -*-
 """
-segment：定位每首歌在整场里的起止 -> segments.json。
+segment：整场切分 -> segments.json（方案见 docs/design/song_segmentation.md）。
 
-1) 粗定位（文本）：内嵌字幕轨（直播实时字幕，滚动显示）还原成连续词流，每 3 个词取一个 10 词窗口，
-   和歌单里每首歌的歌词逐行模糊匹配；按歌单顺序做单调 DP（每首歌一段连续窗口，中间允许讲话/过场），
-   得到每首歌第一句、最后一句大致在哪。没有字幕轨时用 Qwen ASR 识别人声代替（_asr_words）。
-2) 精修：
-   - 转播画面上有歌名字幕（concert.json 的 title_box 给出位置，如 Amazon 转播左下角）：整场每个关键帧 OCR，
-     歌名出现的时段就是这首歌（含前奏尾奏），最可靠
-   - 否则用音频：从第一句往前找前奏起点、从最后一句往后找尾奏 + 掌声（准确度有限，审核页人工调）
-   - 两种情况都把歌前紧挨着的讲话（人声活跃但不在奏乐，≤ 60s）并进这首
-3) 人工在审核页上改过的边界（manual=true）重跑时保留，--force 才覆盖。
+1) 词流：有转播字幕用字幕；没有用 signals.asr_words（人声轨按停顿切成不重叠的小段识别）。
+2) 认歌：每 3 个词一个 10 词窗口，和每首歌的歌词比分；按歌单顺序走的状态模型（每首歌 + 歌前的非歌状态）：
+   - 窗口归某首歌得软分数 clip((分数 − 70) / 15, −1, 1)
+   - 窗口在唱（任何一首 ≥ SING）却归非歌状态，要扣分：非歌状态只在没歌词的地方免费
+   - 换状态有固定代价，跳过歌单里的歌另外扣分
+   得到每首歌的歌词核心（归这首、分数 ≥ TRIM 的第一个 ~ 最后一个窗口）。有歌名字幕（title_box）时用歌名时段扩大核心。
+3) 起止：music_edges.boundaries 按每秒的声音类别定（signals.sound_events，AudioSet 分类模型，不用响度阈值）：
+   包住歌词核心的那段连续音乐 + 紧跟的欢呼；歌前紧挨着前奏的讲话 ≤ 60 s 归下一首。
+4) 歌与歌之间逐段标类型（音乐 / 讲话 / 欢呼 / 安静），讲话带识别原文；歌单里的 tape 标成过场。
+5) 检查：歌词覆盖率低、空档里有歌词、空档里有认不出的长段音乐，都写进 flags。
+6) 人工改过的边界（manual=true）保留，新算法的结果记在 auto 里对照；--force 才覆盖。
+   边界变了的歌同步 song.json 和 vertical_source.json 的 slice（旧值备份在 cut-revisions/），
+   变了哪些写 reports/segment_changes.json，后面只重跑这些歌的字幕。
+
+    .venv/bin/python -m workflow.live.segment <场次> [--dry-run] [--force]
 """
 
+import hashlib
+import json
 import re
+import sys
 import unicodedata
 
 import numpy as np
 
-from .paths import read_json, write_json
+from .paths import Concert, read_json, write_json
 from .util import hms
 
-WIN, STEP = 10, 3            # 字幕词窗口：10 个词，步长 3
+WIN, STEP = 10, 3            # 词窗口：10 个词，步长 3
 MIN_LINE = 12                # 参与匹配的歌词行至少这么多字符（太短的行到处都能匹配上）
-HIT, MARGIN = 85, 6          # 窗口匹配度 >= HIT、且比其他歌高 MARGIN，才算这首歌的证据
-CLUSTER_GAP = 90.0           # 证据之间隔超过这么久就分簇，取证据最多的一簇（防止零星误匹配把一首歌拉长）
-CAPTION_LAG = 2.5            # 实时字幕比开口晚的秒数（经验值）
-WIN_SPAN = 3.5               # 一个 10 词窗口大约覆盖的演唱时长
-HOP = 0.1                    # 音频特征帧长
-MAX_INTRO, MAX_OUTRO = 50.0, 40.0
-MAX_TALK = 60.0              # 歌前不超过这么长的讲话并进这首歌
-APPLAUSE_TAIL = 3.0
-SEP_GAP = 75.0               # 歌名首帧离前一个分隔帧这么近，中间算这首的前奏
+HIT = 85                     # 强证据（统计置信度、检查空档用）
+SOFT_LO, SOFT_SPAN = 70, 15  # 软分数 clip((S − 70) / 15, −1, 1)
+SING = 80                    # 窗口里任何一首 ≥ 这个 = 在唱
+GAP_PEN = 0.5                # 在唱却归非歌状态，每个窗口扣这么多
+SWITCH = 3.0                 # 换状态的代价（防止一首歌被切碎）
+SKIP_PEN = 30.0              # 每跳过歌单里一首歌
+POOL = 2                     # 软分数取前后这么多个窗口里的最大值
+TRIM = 60                    # 歌词核心两头去掉低于这个分的窗口
+LINE_HIT = 80                # 一行歌词算「唱到了」的分数
+CAPTION_LAG = 2.5            # 转播实时字幕比开口晚的秒数（只对字幕用）
+MAX_WIN_SPAN = 6.0           # 词稀疏时一个窗口会跨很长的空白，按这么长算
+MIN_PART = 2.0               # 空档里的小段至少这么长才列出来
+UNKNOWN_MUSIC = 20.0         # 空档里认不出是哪首的音乐超过这么久：可能漏了歌
+LOW_COVER = 0.4              # 歌词覆盖率低于这个标红
+GAP_SHARE = 0.25             # 全场非歌（扣掉过场）超过这个比例，整场标「需人工确认」
 
 
 def norm(s):
@@ -57,11 +72,11 @@ def caption_words(path):
 
 def windows(words):
     return [(words[i][0], words[min(i + WIN, len(words)) - 1][0], " ".join(w for _, w in words[i:i + WIN]))
-            for i in range(0, max(1, len(words) - WIN), STEP)]
+            for i in range(0, max(1, len(words) - WIN + 1), STEP) if words]
 
 
-def score_matrix(wins, songs, lyrics):
-    """S[i, k] = 第 i 个窗口和第 k 首歌任一行歌词的最大 partial_ratio。"""
+def score_lines(wins, songs, lyrics):
+    """M[i, j] = 第 i 个窗口和第 j 行歌词的 partial_ratio；owner[j] = 这行属于第几首。"""
     from rapidfuzz import fuzz, process
     lines, owner = [], []
     for k, it in enumerate(songs):
@@ -70,118 +85,103 @@ def score_matrix(wins, songs, lyrics):
             if len(l) >= MIN_LINE:
                 lines.append(l)
                 owner.append(k)
-    owner = np.array(owner)
     M = process.cdist([w for *_, w in wins], lines, scorer=fuzz.partial_ratio, workers=-1, dtype=np.uint8)
-    S = np.zeros((len(wins), len(songs)), np.float32)
-    for k in range(len(songs)):
+    return M, np.array(owner, int)
+
+
+def song_scores(M, owner, K):
+    S = np.zeros((M.shape[0], K), np.float32)
+    for k in range(K):
         if (owner == k).any():
             S[:, k] = M[:, owner == k].max(1)
     return S
 
 
-def specific(S):
-    """窗口只像这一首（比其他歌高出 MARGIN）才算这首的证据；oh oh / baby 这类到处都能匹配上的不算。"""
-    other = np.zeros_like(S)
-    for k in range(S.shape[1]):
-        other[:, k] = np.delete(S, k, axis=1).max(1) if S.shape[1] > 1 else 0
-    return (S >= HIT) & (S - other >= MARGIN)
-
-
-def order_dp(S, skip_pen=150.0):
-    """状态 2k = 第 k 首之前的空档，2k+1 = 第 k 首；只能往后走（按歌单顺序）。
-    窗口放进第 k 首：只像这首的得 (S - HIT + 4)，明显不是这首（S < 70）扣 6，其余 0；放进空档 0 分。
-    允许跳过一首（罚 skip_pen），例如歌单写了但这场转播里没有。返回每个窗口的状态。"""
+def emissions(S):
+    """每个窗口在每个状态的得分。状态 2k = 第 k 首之前的非歌状态，2k+1 = 第 k 首，2K = 最后一首之后。"""
     N, K = S.shape
-    ns = 2 * K + 1
-    spec = specific(S)
-    emit = np.zeros((N, ns), np.float32)
-    for k in range(K):
-        emit[:, 2 * k + 1] = np.where(spec[:, k], S[:, k] - HIT + 4, np.where(S[:, k] < 70, -6.0, 0.0))
+    E = np.zeros((N, 2 * K + 1), np.float32)
+    # 现场识别好坏交替（一个窗口 90 分、下一个 55 分）：填低谷——前后 POOL 个窗口里两边都有高分，取两边较低的那个；
+    # 只填中间、不往外扩（两首歌交界处不会互相渗透）
+    pad = np.pad(S, ((POOL, POOL), (0, 0)), mode="edge")
+    left = np.stack([pad[POOL - d:POOL - d + N] for d in range(POOL + 1)]).max(0)
+    right = np.stack([pad[POOL + d:POOL + d + N] for d in range(POOL + 1)]).max(0)
+    P = np.maximum(S, np.minimum(left, right))
+    E[:, 1::2] = np.clip((P - SOFT_LO) / SOFT_SPAN, -1, 1)
+    singing = np.clip((S.max(1) - SING) / 10, 0, 1) if K else np.zeros(N)
+    E[:, 0::2] = -GAP_PEN * singing[:, None]
+    return E
+
+
+def order_dp(S, max_jump=8):
+    """按歌单顺序的 Viterbi：只能停留或往后走；换状态扣 SWITCH，每跳过一首歌扣 SKIP_PEN。返回每个窗口的状态。"""
+    E = emissions(S)
+    N, ns = E.shape
+    if N == 0:
+        return np.zeros(0, int)
     NEG = -1e18
+    # 从 f 走到 s 跳过的歌 = (f, s) 之间的奇数状态个数
+    cost = {d: [SWITCH + SKIP_PEN * sum(1 for t in range(s - d + 1, s) if t % 2) for s in range(ns)]
+            for d in range(1, max_jump + 1)}
     dp = np.full(ns, NEG)
-    dp[0], dp[1] = emit[0, 0], emit[0, 1]
+    dp[0], dp[1] = E[0, 0], E[0, 1]
     back = np.zeros((N, ns), np.int16)
     for i in range(1, N):
-        new = np.full(ns, NEG)
-        for s in range(ns):
-            # 来源：s（停留）、s-1（前进一格）、s-2（两首歌直接衔接，跳过空档）、更远（跳过整首歌，罚分）
-            best, arg = dp[s], s
-            for d in (1, 2):
-                if s - d >= 0 and dp[s - d] > best:
-                    best, arg = dp[s - d], s - d
-            for d in range(3, 7):
-                if s - d >= 0 and dp[s - d] - skip_pen * (d // 2) > best:
-                    best, arg = dp[s - d] - skip_pen * (d // 2), s - d
-            new[s] = best + emit[i, s]
-            back[i, s] = arg
-        dp = new
+        best, arg = dp.copy(), np.arange(ns)
+        for d in range(1, max_jump + 1):
+            cand = np.full(ns, NEG)
+            cand[d:] = dp[:-d] - np.array(cost[d][d:])
+            better = cand > best
+            best[better], arg[better] = cand[better], (np.arange(ns) - d)[better]
+        dp = best + E[i]
+        back[i] = arg
     s = int(np.argmax(dp))
-    path = np.zeros(N, np.int16)
+    path = np.zeros(N, int)
     for i in range(N - 1, -1, -1):
         path[i] = s
         s = back[i, s]
     return path
 
 
-def coarse_spans(c, songs, lyrics):
-    """每首歌：字幕证据给出的 (第一句开口, 最后一句结束, 强匹配窗口数)。"""
-    words = caption_words(c.captions) if c.captions.exists() else _asr_words(c)
+def split_repeats(path, songs, lyrics, T0, min_gap=20.0):
+    """歌单里连着两首歌词一样（同一首唱两遍，比如正式版 + 后台清唱）：DP 分不开，全归了前一首。
+    把前一首的窗口在中间最长的停顿（≥ min_gap）处切开，后半归后一首。"""
+    for k in range(len(songs) - 1):
+        if lyrics[songs[k]["name"]] != lyrics[songs[k + 1]["name"]] or (path == 2 * k + 3).any():
+            continue
+        idx = np.where(path == 2 * k + 1)[0]
+        if len(idx) < 2:
+            continue
+        gaps = np.diff(T0[idx])
+        j = int(gaps.argmax())
+        if gaps[j] >= min_gap:
+            path[idx[j + 1]:idx[-1] + 1][path[idx[j + 1]:idx[-1] + 1] == 2 * k + 1] = 2 * k + 3
+
+
+def coarse(words, songs, lyrics, lag):
+    """每首歌的歌词核心 + 每个窗口的信息。返回 (spans, ctx)。"""
     wins = windows(words)
-    S = score_matrix(wins, songs, lyrics)
+    M, owner = score_lines(wins, songs, lyrics)
+    S = song_scores(M, owner, len(songs))
     path = order_dp(S)
-    T0 = np.array([w[0] for w in wins])
-    T1 = np.minimum(np.array([w[1] for w in wins]), T0 + 6.0)  # 字幕稀疏时一个窗口会跨过很长的空白
-    spec = specific(S)
-    spans, talk = [], []
-    for k in range(len(songs)):
-        idx = np.where((path == 2 * k + 1) & spec[:, k])[0]
+    T0 = np.array([w[0] for w in wins]) - lag
+    Tend = np.array([w[1] for w in wins]) - lag
+    T1 = np.minimum(Tend, T0 + MAX_WIN_SPAN) + 1.0
+    Ta = np.maximum(T0, Tend - MAX_WIN_SPAN)   # 窗口跨了很长的空白（过场里没词）：开头按最后几个词算
+    split_repeats(path, songs, lyrics, T0)
+    spans = []
+    for k, it in enumerate(songs):
+        idx = np.where(path == 2 * k + 1)[0]
+        idx = idx[S[idx, k] >= TRIM]
         if len(idx) == 0:
             spans.append(None)
             continue
-        clusters = np.split(idx, np.where(np.diff(T0[idx]) > CLUSTER_GAP)[0] + 1)
-        best = max(clusters, key=len)
-        spans.append({"first": float(T0[best[0]] - CAPTION_LAG), "last": float(T1[best[-1]] - CAPTION_LAG + 1.0),
-                      "hits": int(len(best))})
-    # 空档里的字幕词 = 讲话（或过场里的台词），审核页时间轴上显示，也用来判断歌前讲话
-    gap = np.where(path % 2 == 0)[0]
-    for i in gap:
-        if not talk or T0[i] - talk[-1][1] > 4.0:
-            talk.append([float(T0[i]), float(T1[i])])
-        else:
-            talk[-1][1] = float(T1[i])
-    return spans, [(s - CAPTION_LAG, e - CAPTION_LAG + 1.0) for s, e in talk if e - s >= 2.0]
-
-
-def _asr_words(c):
-    """没有字幕轨：按30秒窗口识别；已有全场人声则复用，否则用原音频。
-
-    粗定位不先加载整场分离模型。正式分离和精校在逐首字幕模块中执行。
-    """
-    import librosa
-    from openai import OpenAI
-    import llm
-    from qwen_asr import ENDPOINT, SR, transcribe
-    import os
-    from concurrent.futures import ThreadPoolExecutor
-    cache = c.dir / "asr_words.json"
-    if cache.exists():
-        return [tuple(x) for x in read_json(cache)]
-    llm.load_env()
-    client = OpenAI(base_url=ENDPOINT, api_key=os.environ["ALIYUN_BAILIAN_API_KEY"])
-    y, _ = librosa.load(str(c.vocals if c.vocals.is_file() else c.audio), sr=SR, mono=True)
-    starts = np.arange(0, len(y) / SR, 25.0)
-
-    def one(t):
-        return t, transcribe(client, y[int(t * SR): int((t + 30) * SR)], None) or ""
-    with ThreadPoolExecutor(8) as ex:
-        res = list(ex.map(one, starts))
-    words = []
-    for t, text in res:
-        ws = norm(text).split()
-        words += [(float(t + 30 * j / max(1, len(ws))), w) for j, w in enumerate(ws)]
-    words.sort()
-    write_json(cache, words)
-    return words
+        a, b = float(Ta[idx[0]]), float(T1[idx[-1]])
+        inside = np.where((T0 >= a) & (T0 <= b))[0]
+        mine = owner == k
+        cover = float((M[np.ix_(inside, mine)].max(0) >= LINE_HIT).mean()) if mine.any() and len(inside) else 0.0
+        spans.append({"first": a, "last": b, "hits": int((S[idx, k] >= HIT).sum()), "cover": round(cover, 2)})
+    return spans, {"wins": wins, "S": S, "path": path, "T0": T0, "T1": T1, "Ta": Ta}
 
 
 # ---------------------------------------------------------------- 画面：歌名字幕 OCR
@@ -294,210 +294,232 @@ def title_spans(ocr, songs, coarse, gap=20.0):
     return out
 
 
-# ---------------------------------------------------------------- 音频：特征 + 边界精修
+# ---------------------------------------------------------------- 起止、空档、检查
 
-def features(c):
-    """0.1s 一帧：mix_db 整场响度，voc_db 人声响度，flat 伴奏频谱平坦度（越低越像音乐）。缓存到 features.npz。"""
-    if c.features.exists():
-        f = np.load(c.features)
-        if "voc_db" in f.files or not c.vocals.exists():  # 先于人声分离算的缓存，有了人声要重算
-            return {k: f[k] for k in f.files}
-    import librosa
-    sr = 16000
-    hop = int(sr * HOP)
-    print("计算音频特征（整场，一次）...", flush=True)
-    mix, _ = librosa.load(str(c.audio), sr=sr, mono=True)
-    out = {}
-    if c.vocals.exists():
-        voc, _ = librosa.load(str(c.vocals), sr=sr, mono=True)
-        n = min(len(mix), len(voc))
-        mix, voc = mix[:n], voc[:n]
-        inst = mix - voc
-        out["voc_db"] = librosa.amplitude_to_db(librosa.feature.rms(y=voc, frame_length=hop * 2, hop_length=hop)[0], ref=1.0)
-    else:
-        inst = mix
-    out["mix_db"] = librosa.amplitude_to_db(librosa.feature.rms(y=mix, frame_length=hop * 2, hop_length=hop)[0], ref=1.0)
-    spec = np.abs(librosa.stft(inst, n_fft=2048, hop_length=hop)) + 1e-10
-    band = spec[16:384]  # 约 125Hz ~ 3kHz：音乐的和声主要在这里，掌声在这里也接近白噪声
-    out["flat"] = np.exp(np.log(band).mean(0)) / band.mean(0)
-    n = min(len(v) for v in out.values())
-    out = {k: v[:n].astype(np.float32) for k, v in out.items()}
-    np.savez(c.features, **out)
-    return out
+def gap_parts(L, g0, g1, words):
+    """[g0, g1) 按声音类别（已去抖）切成小段：音乐、讲话、欢呼、安静/其他。讲话和音乐段带识别原文。"""
+    from .music_edges import NAMES, label_runs
+    parts = []
+    for g, t0, t1 in label_runs(L, g0, g1):
+        t0, t1 = max(t0, g0), min(t1, g1)
+        if parts and (t1 - t0 < MIN_PART or parts[-1]["kind"] == NAMES[g]):
+            parts[-1]["end"] = round(t1, 1)   # 太短的并进前一段
+        else:
+            parts.append({"kind": NAMES[g], "start": round(t0, 1), "end": round(t1, 1)})
+    for p in parts:
+        if p["kind"] in ("讲话", "音乐"):
+            text = " ".join(w for t, w in words if p["start"] <= t < p["end"])
+            if text:
+                p["text"] = text
+    return parts
 
 
-def smooth(x, sec):
-    k = max(1, int(sec / HOP))
-    return np.convolve(x, np.ones(k) / k, mode="same")
-
-
-class Audio:
-    def __init__(self, f):
-        self.mix = smooth(f["mix_db"], 1.0)
-        self.flat = smooth(f["flat"], 1.5)
-        self.voc = smooth(f["voc_db"], 0.5) if "voc_db" in f else None
-        # 阈值按整场分布定：平坦度低于整场 60% 分位、响度高于 15% 分位，算「在奏乐」
-        self.flat_thr = float(np.percentile(self.flat, 60))
-        self.mix_thr = float(np.percentile(self.mix, 15))
-        self.voc_thr = float(np.percentile(self.voc, 70)) if self.voc is not None else None
-        self.music = (self.flat < self.flat_thr) & (self.mix > self.mix_thr)
-        self.n = len(self.mix)
-
-    def i(self, t):
-        return int(np.clip(t / HOP, 0, self.n - 1))
-
-    def walk(self, t, limit, step, allow=2.0):
-        """从 t 出发朝 step 方向（±1）走，音乐断开超过 allow 秒就停，最多走到 limit。返回音乐的边缘时刻。"""
-        i, lim = self.i(t), self.i(limit)
-        edge, quiet = i, 0
-        while (i - lim) * step < 0:
-            i += step
-            if self.music[i]:
-                edge, quiet = i, 0
-            else:
-                quiet += 1
-                if quiet * HOP > allow:
-                    break
-        return edge * HOP, (i - lim) * step >= 0
-
-    def talking(self, t0, t1):
-        """[t0, t1] 里人声活跃、但不在奏乐的时段的开头（讲话），没有返回 None。"""
-        if self.voc is None or t1 <= t0:
-            return None
-        a, b = self.i(t0), self.i(t1)
-        talk = (self.voc[a:b] > self.voc_thr) & ~self.music[a:b]
-        hit = np.where(talk)[0]
-        return (a + hit[0]) * HOP if len(hit) and talk.mean() > 0.15 else None
-
-    def applause_end(self, t, limit):
-        """t 之后响度回落到音乐阈值以下的时刻（掌声结束），最多 APPLAUSE_TAIL 秒。"""
-        a, b = self.i(t), self.i(min(limit, t + APPLAUSE_TAIL))
-        low = np.where(self.mix[a:b] < self.mix_thr + 6)[0]
-        return (a + low[0]) * HOP if len(low) else b * HOP
-
-
-def talk_before(talk, start, floor):
-    """字幕轨里紧挨在 start 之前的讲话（相邻讲话间隔 < 8s 连成一段，最后一段离 start < 20s），返回讲话开头。"""
-    t = None
-    for s, e in sorted(talk, reverse=True):
-        if s >= start - 1.0 or s < floor:   # 歌开始以后才开口的不算；讲话字幕可以延续到前奏里
+def build_gaps(items, setlist, L, words, ctx, songs, duration):
+    """歌与歌之间的每段空档：小段类型、过场名、空档里的歌词证据、认不出的音乐。"""
+    placed = sorted((x for x in items if x.get("start") is not None), key=lambda x: x["start"])
+    gaps = []
+    for x, y in zip([None] + placed, placed + [None]):
+        g0 = x["end"] if x else 0.0
+        g1 = y["start"] if y else duration
+        if g1 - g0 < 1.0:
             continue
-        e = min(e, start)
-        if (t is None and start - e < 20.0) or (t is not None and t - e < 8.0):
-            t = s
-        elif t is not None:
-            break
-    return t
-
-
-def refine_edges(spans, titles, audio, duration, talk=None):
-    """按顺序逐首定边界：开头不早于上一首结尾，结尾不晚于下一首开头。有歌名字幕用字幕时段，否则用音频规则。"""
-    out, prev_end = [], 0.0
-    for k, sp in enumerate(spans):
-        if sp is None:
-            out.append(None)
-            continue
-        ti = titles[k] if titles else None
-        nxt_sp = next(((spans[j], titles[j] if titles else None) for j in range(k + 1, len(spans)) if spans[j]), None)
-        nxt = duration if nxt_sp is None else (nxt_sp[1]["start"] if nxt_sp[1] else nxt_sp[0]["first"])
+        i0, i1 = (x["idx"] if x else 0), (y["idx"] if y else 10 ** 6)
+        tapes = [it["title"] for it in setlist if i0 < it["idx"] < i1 and it["kind"] != "song"]
+        parts = gap_parts(L, g0, g1, words)
         flags = []
-        if ti:
-            # 歌名字幕有时晚出现（亮背景上 OCR 读不出）：字幕轨第一句更早、又没越过分隔帧，就用第一句
-            # 歌名区域有时被转播的二维码推广条盖住、读不出：分隔帧（MADRID）一结束歌就开始了，
-            # 两者相距不远（≤ SEP_GAP）就从分隔帧后面算起
-            sep = ti["sep_before"]
-            floor = max(prev_end, sep + 1.0 if sep is not None else 0.0)
-            start = max(floor, min(ti["start"], sp["first"] - 2.0))
-            if sep is not None and 0 < start - (sep + 1.0) <= SEP_GAP:
-                start = max(prev_end, sep + 1.0)
-        else:
-            lo = max(prev_end, sp["first"] - MAX_INTRO)
-            start, capped = audio.walk(sp["first"], lo, -1) if audio else (sp["first"] - 8.0, False)
-            if capped and lo > prev_end:
-                flags.append("前奏找不到起点（到了 50s 上限）")
-            flags.append("没有歌名字幕，边界按音频估计")
-        # 歌前讲话：有字幕轨用字幕里的讲话段（准），否则用音频（人声活跃且不在奏乐，粗）。
-        # 比 MAX_TALK 长就整段都不并入（不从句子中间切开），只提示
-        if talk is not None:
-            ts = talk_before(talk, start, prev_end)
-        else:
-            ts = audio.talking(max(prev_end, start - MAX_TALK - 20), start) if audio else None
-        if ts is not None and start - ts <= MAX_TALK:
-            start = ts - 0.5
-            flags.append("含歌前讲话")
-        elif ts is not None:
-            flags.append(f"歌前有 {start - ts:.0f}s 讲话，未并入")
-        start = max(prev_end, start - 0.5)
-        if ti:
-            ceil = ti["sep_after"] - 1.0 if ti["sep_after"] is not None else nxt
-            end = min(max(ti["end"], sp["last"] + 2.0), ceil)
-            if ti["sep_after"] is not None and 0 < ceil - end <= 20.0:
-                end = ceil
-        else:
-            hi = min(nxt - 1.0, sp["last"] + MAX_OUTRO)
-            end, capped = audio.walk(sp["last"], hi, +1) if audio else (sp["last"] + 6.0, False)
-            if capped and hi < nxt - 1.0:
-                flags.append("尾奏找不到终点（到了 40s 上限）")
-        end = audio.applause_end(end, nxt - 0.5) if audio else end
-        end = max(min(end, nxt - 0.5), start + 1.0)   # 和下一首直接衔接时切在下一首开头之前
-        out.append({"start": round(start, 2), "end": round(end, 2), "flags": flags})
-        prev_end = out[-1]["end"]
-    return out
+        # 紧挨着两边歌的边界（5 s 内）的歌词不算：是前奏 / 尾奏里的零星词
+        sel = np.where((ctx["T0"] >= g0 + 5) & (ctx["T0"] < g1 - 5) & (ctx["S"].max(1) >= HIT))[0] if len(ctx["T0"]) else []
+        for k in sorted({int(ctx["S"][i].argmax()) for i in sel}):
+            ts = [float(ctx["T0"][i]) for i in sel if int(ctx["S"][i].argmax()) == k]
+            if len(ts) >= 2:
+                flags.append(f"空档里有《{songs[k]['title']}》的歌词（{hms(ts[0])} 起 {len(ts)} 处）")
+        music = sum(p["end"] - p["start"] for p in parts if p["kind"] == "音乐")
+        if tapes:   # 歌单标了过场：过场影片的音乐常比歌轻很多，不讲话的部分都算过场；讲话算过场里的旁白
+            for p in parts:
+                p["kind"] = "过场（旁白）" if p["kind"] == "讲话" else "过场"
+        elif music >= UNKNOWN_MUSIC:
+            flags.append(f"空档里有 {music:.0f} s 认不出的音乐（可能漏了歌，或歌单没写这段过场）")
+        gaps.append({"start": round(g0, 2), "end": round(g1, 2), "interludes": tapes, "parts": parts,
+                     "talk": [[p["start"], p["end"]] for p in parts if p["kind"] == "讲话"], "flags": flags})
+    return gaps
+
+
+def keep_order(items):
+    """保留的人工边界和新算法的边界之间不重叠：新算法的那首让给人工的。"""
+    placed = [x for x in items if x.get("start") is not None]
+    for a, b in zip(placed, placed[1:]):
+        if a["end"] > b["start"]:
+            if b.get("manual") and not a.get("manual"):
+                a["end"] = b["start"]
+            else:
+                b["start"] = a["end"]
+
+
+def sync_songs(c, items):
+    """边界变了、不是人工锁定的歌：同步 song.json 和 vertical_source.json 的 slice，旧值备份。返回变了的歌名。"""
+    from workflow.runtime import locked
+    changed = []
+    with locked(c.dir / ".source-policy.lock", blocking=True):
+        policy_path = c.dir / "vertical_source.json"
+        policies = read_json(policy_path, {"songs": {}})
+        version = hashlib.sha256(json.dumps([[x["name"], x["start"], x["end"]] for x in items]).encode()).hexdigest()[:16]
+        backup = c.dir / "cut-revisions" / version
+        for x in items:
+            if x.get("start") is None or x.get("manual"):
+                continue
+            song_path = c.song_dir(x) / "song.json"
+            song = read_json(song_path, {})
+            span = [x["start"], x["end"]]
+            old = song.get("slice")
+            if old and abs(old[0] - span[0]) < 0.5 and abs(old[1] - span[1]) < 0.5:
+                continue
+            backup.mkdir(parents=True, exist_ok=True)
+            if not (backup / (x["name"] + ".json")).exists():
+                write_json(backup / (x["name"] + ".json"), song)
+            song["slice"] = span
+            write_json(song_path, song)
+            if x["name"] in policies.get("songs", {}):
+                policies["songs"][x["name"]]["slice"] = span
+            changed.append({"name": x["name"], "old": old, "new": span})
+        if changed:
+            if not (backup / "vertical_source.json").exists():
+                write_json(backup / "vertical_source.json", read_json(policy_path, {}))
+            write_json(policy_path, policies)
+    return changed
 
 
 def stage_segment(c, a):
+    from . import music_edges as ME
+    from .signals import asr_words
     info = read_json(c.info)
-    items = c.items()
-    songs = [it for it in items if it["kind"] == "song"]
+    setlist = c.items()
+    songs = [it for it in setlist if it["kind"] == "song"]
     lyrics = {}
     for it in songs:
         p = c.song_dir(it) / "lyrics.txt"
-        lyrics[it["name"]] = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+        lyrics[it["name"]] = [l for l in p.read_text(encoding="utf-8").splitlines() if not l.startswith("[")] if p.exists() else []
         if not lyrics[it["name"]]:
             print(f"⚠ {it['title']} 没有歌词，只能靠前后歌曲夹出位置")
-    spans, talk = coarse_spans(c, songs, lyrics)
-    audio = Audio(features(c)) if c.audio.exists() else None
-    if audio and audio.voc is None:
-        print("整场粗定位使用原音频；人声分离与讲话精校在逐曲字幕阶段执行")
-    titles = title_spans(title_ocr(c), songs, spans) if c.source.exists() else None
+    if c.captions.exists():
+        words, lag = caption_words(c.captions), CAPTION_LAG
+    else:
+        words, lag = asr_words(c), 0.0
+    words = [(t - lag, w) for t, w in words]
+    spans, ctx = coarse(words, songs, lyrics, 0.0)
+    titles = title_spans(title_ocr(c), songs, spans) if c.source.exists() and info.get("title_box") else None
     if titles:
         print(f"歌名字幕定位到 {sum(t is not None for t in titles)}/{len(songs)} 首")
-    edges = refine_edges(spans, titles, audio, info["duration"], talk if c.captions.exists() else None)
+        for sp, ti in zip(spans, titles):
+            if sp and ti:
+                sp["first"], sp["last"] = min(sp["first"], ti["start"] + 1.0), max(sp["last"], ti["end"] - 1.0)
+
+    from .signals import sound_events
+    found = [(it, sp) for it, sp in zip(songs, spans) if sp]
+    # 只判断空档：歌词核心里本来就在唱（算音乐），不用过一遍分类模型
+    cores = sorted((sp["first"], sp["last"]) for _, sp in found)
+    dur = info["duration"]
+    gaps_todo = [(b0, a1) for (a0, b0), (a1, b1) in zip(cores, cores[1:]) if a1 > b0]
+    gaps_todo += [(0.0, cores[0][0])] if cores else []
+    gaps_todo += [(cores[-1][1], dur)] if cores else []
+    ev = sound_events(c, gaps_todo)["label"].astype(int)
+    for a0, b0 in cores:
+        ev[max(0, int(a0)):int(np.ceil(b0))] = ME.MUSIC
+    ev[ev < 0] = ME.OTHER
+    L = ME.smooth_labels(ev)
+    C = [{"name": it["name"], "title": it["title"], "a": sp["first"], "b": sp["last"],
+          "key": norm(re.sub(r"\s*\([^)]*\)", "", it["title"])).replace("'", "")} for it, sp in found]
+    # 歌单里前面紧挨着过场的歌（中间只有 tape / interlude）
+    tape_before, prev = set(), None
+    for it in setlist:
+        if it["kind"] == "song":
+            if prev == "tape":
+                tape_before.add(it["name"])
+            prev = "song"
+        elif prev:
+            prev = "tape"
+    bounds = {x["name"]: x for x in ME.boundaries(L, C, tape_before, words)} if C else {}
 
     old = {x["name"]: x for x in (c.load("segments") or {}).get("items", [])}
-    out = []
-    for it, sp, ed in zip(songs, spans, edges):
+    items, auto = [], []
+    for it, sp in zip(songs, spans):
         seg = {"idx": it["idx"], "name": it["name"], "title": it["title"], "kind": "song"}
         if sp is None:
-            seg.update({"start": None, "end": None, "confidence": 0.0, "flags": ["字幕里没找到这首歌，需人工定位"]})
+            seg.update({"start": None, "end": None, "confidence": 0.0, "flags": ["没找到这首歌的歌词，需人工定位"]})
         else:
-            n_lines = max(1, sum(len(norm(l)) >= MIN_LINE for l in lyrics[it["name"]]))
-            conf = min(1.0, sp["hits"] / (0.6 * n_lines))
-            seg.update({"start": ed["start"], "end": ed["end"], "lyric_start": round(sp["first"], 2),
-                        "lyric_end": round(sp["last"], 2), "hits": sp["hits"], "confidence": round(conf, 2),
-                        "flags": ed["flags"] + (["字幕证据少"] if conf < 0.35 else [])})
+            bd = bounds[it["name"]]
+            flags = []
+            if sp["cover"] < LOW_COVER:
+                flags.append(f"歌词只覆盖 {sp['cover']:.0%}（可能切丢了，或现场是短版）")
+            if bd.get("confirm"):
+                flags.append("和相邻的歌连着唱，切点需确认")
+            seg.update({"start": round(bd["start"], 2), "end": round(bd["end"], 2),
+                        "lyric_start": round(sp["first"], 2), "lyric_end": round(sp["last"], 2),
+                        "hits": sp["hits"], "confidence": sp["cover"], "why": bd["why"], "flags": flags})
+        auto.append(dict(seg))
         prev = old.get(it["name"])
         if prev and prev.get("manual") and not a.force:
-            seg.update({k: prev[k] for k in ("start", "end", "manual")})
-            seg["flags"] = [f for f in seg["flags"] if "人工" not in f] + ["边界已人工调整"]
-        out.append(seg)
-    # 歌与歌之间的空档：按歌单标出过场名字，审核页时间轴用
-    gaps = []
-    for x, y in zip([None] + out, out + [None]):
-        g0 = x["end"] if x and x["end"] is not None else 0.0
-        g1 = y["start"] if y and y["start"] is not None else info["duration"]
-        if g1 - g0 < 1.0:
-            continue
-        i0 = x["idx"] if x else 0
-        i1 = y["idx"] if y else len(items) + 1
-        tapes = [it["title"] for it in items if i0 < it["idx"] < i1]
-        gaps.append({"start": round(g0, 2), "end": round(g1, 2), "interludes": tapes,
-                     "talk": [[round(s, 1), round(e, 1)] for s, e in talk if g0 <= s < g1]})
-    write_json(c.segments, {"items": out, "gaps": gaps})
-    for s in out:
-        if s["start"] is None:
-            print(f"{s['idx']:>3} {s['title'][:30]:<30}  ⚠ 未定位")
-            continue
-        print(f"{s['idx']:>3} {s['title'][:30]:<30} {hms(s['start'])} - {hms(s['end'])} "
-              f"({s['end'] - s['start']:5.0f}s) 置信 {s['confidence']:.2f}  {'；'.join(s['flags'])}")
-    print(f"\n写入 {c.segments}")
+            if seg.get("start") is not None:
+                d = max(abs(seg["start"] - prev["start"]), abs(seg["end"] - prev["end"]))
+                seg["auto"] = {"start": seg["start"], "end": seg["end"], "diff": round(d, 1)}
+                if d > 3:
+                    seg["flags"] = seg["flags"] + [f"新算法 {hms(seg['start'])}–{hms(seg['end'])}，和人工边界差 {d:.0f} s"]
+            for k in ("start", "end", "manual", "cut_revision", "transition_quotes"):
+                if k in prev:
+                    seg[k] = prev[k]
+            seg["flags"] = seg.get("flags", []) + ["边界已人工确认"]
+        items.append(seg)
+    keep_order(items)
+
+    gaps = build_gaps(items, setlist, L, words, ctx, songs, info["duration"])
+    other = sum(g["end"] - g["start"] for g in gaps if not g["interludes"])
+    flags = []
+    if other / info["duration"] > GAP_SHARE:
+        flags.append(f"非歌时间（不算过场）占 {other / info['duration']:.0%}，整场切分需人工确认")
+    out = {"items": items, "gaps": gaps, "flags": flags}
+
+    report = c.dir / "reports"
+    report.mkdir(exist_ok=True)
+    write_json(report / "segments_auto.json", {"items": auto, "gaps": gaps, "flags": flags})
+    print_summary(items, gaps, flags)
+    if getattr(a, "dry_run", False):
+        print(f"\n只算不写（--dry-run），结果在 {report / 'segments_auto.json'}")
+        return out
+    write_json(c.segments, out)
+    changed = sync_songs(c, items)
+    write_json(report / "segment_changes.json", changed)
+    print(f"\n写入 {c.segments}；边界变了的歌 {len(changed)} 首：{', '.join(x['name'] for x in changed) or '无'}")
+    return out
+
+
+def print_summary(items, gaps, flags):
+    rows = [("song", x) for x in items if x.get("start") is not None] + [("gap", g) for g in gaps]
+    for kind, x in sorted(rows, key=lambda r: r[1]["start"]):
+        if kind == "song":
+            mark = "人工" if x.get("manual") else "    "
+            print(f"{x['idx']:>3} {x['title'][:28]:<28} {hms(x['start'])} – {hms(x['end'])} ({x['end'] - x['start']:5.0f}s) "
+                  f"{mark} 覆盖 {x.get('confidence', 0):.2f}  {'；'.join(x.get('flags', []))}")
+        else:
+            desc = "，".join(f"{p['kind']} {p['end'] - p['start']:.0f}s" + (f"「{p['text'][:40]}」" if p["kind"].startswith(("讲话", "过场（")) and p.get("text") else "")
+                            for p in x["parts"] if p["end"] - p["start"] >= 5)
+            tape = f"[{' / '.join(x['interludes'])}] " if x["interludes"] else ""
+            print(f"    ┄ 空档 {hms(x['start'])} – {hms(x['end'])} ({x['end'] - x['start']:4.0f}s) {tape}{desc}  "
+                  f"{'；'.join(x['flags'])}")
+    for x in items:
+        if x.get("start") is None:
+            print(f"{x['idx']:>3} {x['title'][:28]:<28} ⚠ 未定位")
+    for f in flags:
+        print("⚠ " + f)
+
+
+def main():
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("slug")
+    p.add_argument("--dry-run", action="store_true", help="只算、写 reports/segments_auto.json，不改 segments.json 和各首 slice")
+    p.add_argument("--force", action="store_true", help="人工确认过的边界也用新算法覆盖")
+    a = p.parse_args()
+    stage_segment(Concert(a.slug), a)
+
+
+if __name__ == "__main__":
+    main()

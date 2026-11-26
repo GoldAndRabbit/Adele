@@ -17,16 +17,24 @@ class NavigationEndpointTests(unittest.TestCase):
         for slug in ("new_concert", "artist_6164656c65", "singles_261115"):
             with self.subTest(slug=slug), ExitStack() as stack:
                 concert = SimpleNamespace(
-                    slug=slug, info=Path("unused.json"), has_cover_pool=False,
+                    slug=slug, dir=Path(slug), info=Path("unused.json"), has_cover_pool=False,
+                    song_dir=lambda item: Path(slug) / "songs" / item["name"],
                     load=lambda key: {"items": [], "gaps": []})
                 stack.enter_context(patch.object(server, "concert", return_value=concert))
                 stack.enter_context(patch.object(server, "visible_items", return_value=items))
-                stack.enter_context(patch.object(server, "read_json", return_value={"title": "Adele"}))
+                def metadata(path, default=None):
+                    if path.name == "vertical_source.json":
+                        return {"songs": {"hello": {"slice": [10, 212.5]}}}
+                    if path.name == "song.json":
+                        raise AssertionError("selected slice already known")
+                    return {"title": "Adele"}
+                stack.enter_context(patch.object(server, "read_json", side_effect=metadata))
                 stack.enter_context(patch.object(server, "song_summary", side_effect=AssertionError("heavy scan")))
                 stack.enter_context(patch.object(server.review, "load", side_effect=AssertionError("review scan")))
                 result = server.get_concert(slug, navigation=True)
                 self.assertEqual(result["slug"], slug)
                 self.assertEqual([song["name"] for song in result["songs"]], ["hello"])
+                self.assertEqual(result["songs"][0]["cut_duration"], 202.5)
 
 
 @unittest.skipUnless(importlib.util.find_spec("playwright"), "Playwright is required for browser regression checks")
@@ -55,7 +63,7 @@ class NavigationBrowserTests(unittest.TestCase):
                                 if url.query == "navigation=true":
                                     slug = url.path.split("/")[-1]
                                     song = {"idx": 1, "name": "hello", "title": "Hello",
-                                            "kind": "song", "artist": "Adele"}
+                                            "kind": "song", "artist": "Adele", "cut_duration": 202.5}
                                     route.fulfill(json={"slug": slug, "info": {"title": "Adele"},
                                                         "items": [song], "songs": [song],
                                                         "has_cover_pool": False})
@@ -74,6 +82,7 @@ class NavigationBrowserTests(unittest.TestCase):
                                       wait_until="domcontentloaded")
                             page.wait_for_selector("#songs .song-row", timeout=5000)
                             self.assertEqual(page.locator("#songs .song-row").count(), 1)
+                            self.assertEqual(page.locator("#songs .song-list-duration").inner_text(), "3:23")
                             self.assertEqual(
                                 page.locator("#songs .song-row a").get_attribute("href"),
                                 "#/" + target.split("/")[0] + "/hello")

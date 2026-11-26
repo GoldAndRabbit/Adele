@@ -146,7 +146,9 @@ def match_work(cards, plan):
         lines = card.split("编辑作品")[0].strip().splitlines()
         if not lines:
             continue
-        caption = normalized(" ".join(lines[1:]).split("#")[0])
+        # A hash can be part of a song title (e.g. Music Sessions #53).
+        # Keep it and the following text when matching a publication receipt.
+        caption = normalized(" ".join(lines[1:]))
         if normalized(plan["title"]) in caption:
             return True
         candidates.append(lines)
@@ -155,7 +157,7 @@ def match_work(cards, plan):
     for lines in candidates:
         track = plan.get("track", "").split(" / ")[0]
         if not track or not re.search(r"(?<![a-z0-9])" + re.escape(track) + r"(?![a-z0-9])",
-                                      " ".join(lines[1:]).split("#")[0], re.I):
+                                      " ".join(lines[1:]), re.I):
             continue
         timing = re.fullmatch(r"(\d+):(\d{2})", lines[0])
         if timing and abs(60 * int(timing[1]) + int(timing[2]) - plan["duration"]) < 2:

@@ -1,0 +1,435 @@
+{
+  "artists": {
+    "TaylorSwift": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@TaylorSwift",
+        "checked_at": "2026-11-17T00:25:30.439100+00:00",
+        "count": 63500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/taylorswift/",
+        "checked_at": "2026-11-17T00:25:30.439464+00:00",
+        "count": 272000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "LadyGaga": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@LadyGaga",
+        "checked_at": "2026-11-17T00:25:30.439534+00:00",
+        "count": 30900000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/ladygaga/",
+        "checked_at": "2026-11-17T00:25:31.311109+00:00",
+        "count": 61000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "Lorde": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@Lorde",
+        "checked_at": "2026-11-17T00:25:31.335630+00:00",
+        "count": 5200000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/lorde/",
+        "checked_at": "2026-11-17T00:25:31.378461+00:00",
+        "count": 11000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "adele": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@adele",
+        "checked_at": "2026-11-17T00:25:31.990470+00:00",
+        "count": 33500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/adele/",
+        "checked_at": "2026-11-17T00:25:32.373144+00:00",
+        "count": 56000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "TheWeeknd": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@TheWeeknd",
+        "checked_at": "2026-11-17T00:25:32.568705+00:00",
+        "count": 40300000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/theweeknd/",
+        "checked_at": "2026-11-17T00:25:33.241772+00:00",
+        "count": 77000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "rihanna": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@rihanna",
+        "checked_at": "2026-11-17T00:25:33.241963+00:00",
+        "count": 46600000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/badgalriri/",
+        "checked_at": "2026-11-17T00:25:33.392175+00:00",
+        "count": 146000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "KatyPerry": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@KatyPerry",
+        "checked_at": "2026-11-17T00:25:33.968008+00:00",
+        "count": 47500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/katyperry/",
+        "checked_at": "2026-11-17T00:25:34.291517+00:00",
+        "count": 195000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "Shakira": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@Shakira",
+        "checked_at": "2026-11-17T00:25:34.375556+00:00",
+        "count": 54500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/shakira/",
+        "checked_at": "2026-11-17T00:25:34.827890+00:00",
+        "count": 103000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "beyonce": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@beyonce",
+        "checked_at": "2026-11-17T00:25:35.369528+00:00",
+        "count": 29500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/beyonce/",
+        "checked_at": "2026-11-17T00:25:35.648048+00:00",
+        "count": 298000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "HKT48": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@HKT48",
+        "checked_at": "2026-11-17T00:25:36.495855+00:00",
+        "count": 263000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/official_hkt48/",
+        "checked_at": "2026-11-17T00:25:36.526414+00:00",
+        "count": 55000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "OneRepublic": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@OneRepublic",
+        "checked_at": "2026-11-17T00:25:36.736161+00:00",
+        "count": 11300000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/onerepublic/",
+        "checked_at": "2026-11-17T00:25:37.089839+00:00",
+        "count": 3000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "kendricklamar": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@kendricklamar",
+        "checked_at": "2026-11-17T00:25:37.500658+00:00",
+        "count": 20400000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/kendricklamar/",
+        "checked_at": "2026-11-17T00:25:37.654019+00:00",
+        "count": 19000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "OliviaRodrigo": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@OliviaRodrigo",
+        "checked_at": "2026-11-17T00:25:37.960786+00:00",
+        "count": 16900000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/oliviarodrigo/",
+        "checked_at": "2026-11-17T00:25:38.222009+00:00",
+        "count": 43000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "justinbieber": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@justinbieber",
+        "checked_at": "2026-11-17T00:25:38.705319+00:00",
+        "count": 79600000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/justinbieber/",
+        "checked_at": "2026-11-17T00:25:39.139751+00:00",
+        "count": null,
+        "status": "unavailable"
+      }
+    },
+    "EdSheeran": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@EdSheeran",
+        "checked_at": "2026-11-17T00:25:39.149384+00:00",
+        "count": 59300000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/teddysphotos/",
+        "checked_at": "2026-11-17T00:25:39.774365+00:00",
+        "count": 47000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "BTS": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@BTS",
+        "checked_at": "2026-11-17T00:25:39.787371+00:00",
+        "count": 86500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/bts.bighitofficial/",
+        "checked_at": "2026-11-17T00:25:39.831231+00:00",
+        "count": 82000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "BadBunnyPR": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@BadBunnyPR",
+        "checked_at": "2026-11-17T00:25:40.420629+00:00",
+        "count": 53400000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/badbunnypr/",
+        "checked_at": "2026-11-17T00:25:40.700642+00:00",
+        "count": 53000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "DrakeOfficial": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@DrakeOfficial",
+        "checked_at": "2026-11-17T00:25:40.896149+00:00",
+        "count": 33300000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/champagnepapi/",
+        "checked_at": "2026-11-17T00:25:41.195010+00:00",
+        "count": 140000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "brunomars": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@brunomars",
+        "checked_at": "2026-11-17T00:25:41.641264+00:00",
+        "count": 44700000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/brunomars/",
+        "checked_at": "2026-11-17T00:25:41.746892+00:00",
+        "count": 44000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "DuaLipa": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@DuaLipa",
+        "checked_at": "2026-11-17T00:25:42.277467+00:00",
+        "count": 25600000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/dualipa/",
+        "checked_at": "2026-11-17T00:25:42.394850+00:00",
+        "count": 89000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "BillieEilish": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@BillieEilish",
+        "checked_at": "2026-11-17T00:25:42.799142+00:00",
+        "count": 58700000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/billieeilish/",
+        "checked_at": "2026-11-17T00:25:42.871243+00:00",
+        "count": 123000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "ArianaGrande": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@ArianaGrande",
+        "checked_at": "2026-11-17T00:25:43.339893+00:00",
+        "count": 58400000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/arianagrande/",
+        "checked_at": "2026-11-17T00:25:43.563225+00:00",
+        "count": 362000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "BLACKPINK": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@BLACKPINK",
+        "checked_at": "2026-11-17T00:25:43.748809+00:00",
+        "count": 102000000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/blackpinkofficial/",
+        "checked_at": "2026-11-17T00:25:43.869131+00:00",
+        "count": 58000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "sza": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@sza",
+        "checked_at": "2026-11-17T00:25:44.396374+00:00",
+        "count": 6810000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/sza/",
+        "checked_at": "2026-11-17T00:25:44.504377+00:00",
+        "count": 23000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "sabrinacarpenter": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@sabrinacarpenter",
+        "checked_at": "2026-11-17T00:25:45.105674+00:00",
+        "count": 13700000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/sabrinacarpenter/",
+        "checked_at": "2026-11-17T00:25:45.473996+00:00",
+        "count": 51000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "ChappellRoan": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@ChappellRoan",
+        "checked_at": "2026-11-17T00:25:45.620703+00:00",
+        "count": 2500000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "instagram": {
+        "source_url": "https://www.instagram.com/chappellroan/",
+        "checked_at": "2026-11-17T00:25:45.906097+00:00",
+        "count": 8000000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "LinkinPark": {
+      "instagram": {
+        "source_url": "https://www.instagram.com/linkinpark/",
+        "checked_at": "2026-11-17T00:25:46.369336+00:00",
+        "count": 12000000,
+        "approximate": true,
+        "status": "ready"
+      },
+      "youtube": {
+        "source_url": "https://www.youtube.com/@LinkinPark",
+        "checked_at": "2026-11-17T00:25:46.358134+00:00",
+        "count": 25500000,
+        "approximate": true,
+        "status": "ready"
+      }
+    }
+  }
+}

@@ -20,7 +20,7 @@ from .align import CJK, Lyrics, run_alignment, tokens
 
 ROUNDS = 3        # 锚点之间重新识别、再对齐最多几轮
 AGREE = 0.5       # 几个时间来源相差不超过这么多算一致
-LEAD, HOLD, MIN_SHOW = 0.2, 0.4, 0.8
+LEAD, HOLD, MIN_SHOW = 0.8, 0.4, 0.8
 TALK_STEADY = 0.6  # 歌词范围里的歌词外段落：音高稳定度低于这个算在说话
 TALK_STEADY_OUT = 0.8  # 歌词范围之外（开场 / 结尾）：门槛放宽
 BLOCK_GAP = 6.0   # 开头 / 结尾单独一块：和后面隔着这么久没字幕
@@ -115,12 +115,15 @@ def display_rows(o, ly, cells, next_s=None):
     if o.get("live_change"):   # 现场改词：显示听到的原话
         h = o["heard"]
         return [(o["cells"], h[:1].upper() + h[1:])]
+    sung = interjection_heard(line, o.get("heard", ""))
+    if sung:   # Genius 只记了一个语气词（「Oh」），现场唱的是一长串：显示听到的那串
+        return [(o["cells"], sung)]
     pairs = list(zip(o["cells"], o["toks"]))
     # 只显示对上的那一截（现场只唱了半句），还是整句：看后面没对上的词来不来得及唱（每词约 0.3 s）。
     # 来得及（下一句还没开始）就是唱了但没听出来（观众合唱、结尾），显示整句；来不及才是真的只唱了半句
     rest = [t for t in range(max(o["toks"]) + 1, ly.end[k]) if not ly.opt[t]]
     room = (next_s if next_s is not None else 1e9) - cells[o["cells"][-1]]["e"]
-    if o["coverage"] >= 0.6 or o.get("seq") or room >= 0.3 * len(rest):
+    if o["coverage"] >= 0.6 or room >= 0.3 * len(rest):
         lo_t, hi_t = ly.start[k], ly.end[k] - 1
     else:
         lo_t, hi_t = min(o["toks"]), max(o["toks"])
@@ -166,6 +169,25 @@ def display_rows(o, ly, cells, next_s=None):
                 text = text[:m.start()] + text[m.end():]
         out.append(([u for u, _ in seg], tidy(clean_parens(text) or text)))
     return out
+
+
+INTERJECTION = re.compile(r"(?:o+h*|a+h+|e+h+|u+h+|w+h?o+a+h*|ye+a+h*|na+|la+|da+|mm+|hm+|ha+|hey|ay+|ooh+)")
+INTERJECTION_MAX = 6   # 识别出的语气词串最多显示这么多个（Oh-oh-…×12 太长，一屏放不下）
+
+
+def interjection_heard(line, heard):
+    """Genius 这行只有语气词、识别听到的也全是语气词而且更长：返回要显示的识别原话（截到 INTERJECTION_MAX 个），否则 None。"""
+    from workflow.live.gap_fill import clean_parens
+    g = re.findall(r"[^\W\d_]+", (clean_parens(line) or line).lower())
+    h = re.findall(r"[^\W\d_]+", heard)
+    if not g or not h or len(h) <= len(g):
+        return None
+    if not all(INTERJECTION.fullmatch(w.lower()) for w in g + h):
+        return None
+    h = h[:INTERJECTION_MAX]
+    sep = "-" if "-" in heard else " "
+    text = sep.join([h[0][:1].upper() + h[0][1:].lower()] + [w.lower() for w in h[1:]])
+    return tidy(text)
 
 
 # ---------------------------------------------------------------- 主流程
@@ -230,22 +252,10 @@ def run(d, lyrics, out_dir, meta=None):
     n_reads = len(reads)
     medley = len(_rj(d / "song.json", {}).get("parts") or []) > 1 or opts.get("medley_asr_first", False)
 
-    # 顺序校准文字：上一次唱的是 Genius 上一句、下一次是下一句（夹在顺序中间），识别走样或只听到一截也显示整句，标「顺序」；
-    # 不是锚点、也不在顺序中间、只对上不到 SHOW_MIN 的零碎匹配，不算歌词（交给歌词外判断）
-    def step(k):   # Genius 里 k 的下一句（跳过纯语气词 / 和声行）
-        k += 1
-        while k < len(ly.lines) and not ly.key[k]:
-            k += 1
-        return k
-    for i, o in enumerate(occ):
-        prv = occ[i - 1]["k"] if i else None
-        nxt = occ[i + 1]["k"] if i + 1 < len(occ) else None
-        o["between"] = prv is not None and nxt is not None and step(prv) == o["k"] and step(o["k"]) == nxt
-        # 现场改词只在「不在顺序里」时成立（同一句反复唱、每遍换词）；顺序确定的以 Genius 为准（BZRP 1:30 说唱听走样）
-        if o["between"]:
-            o["live_change"] = False
-        o["seq"] = not o["anchor"] and o["between"] and (o["coverage"] < 0.6 or o["sim"] < 0.75)
-        o["shown"] = o["anchor"] or o["between"] or o["coverage"] >= SHOW_MIN
+    # 歌词顺序用于定位。显示参考歌词仍需当前时间窗内的词和发音证据。
+    for o in occ:
+        o["seq"] = False
+        o["shown"] = has_lyric_evidence(o)
     # 歌词范围（第一个锚点到最后一个锚点）之外没有「改词」：只可能是讲话或不出字幕，交给歌词外判断
     anc = [o for o in occ if o["anchor"]]
     lo_a, hi_a = (anc[0]["s"], anc[-1]["e"]) if anc else (0.0, 0.0)
@@ -255,8 +265,6 @@ def run(d, lyrics, out_dir, meta=None):
     occ = [o for o in occ if o["shown"]]
     if medley:
         occ = [o for o in occ if medley_reference_matches(o["heard"], ly.lines[o["k"]])]
-    else:
-        occ = fill_by_order(occ, cells, ly, y, SR)
     # 观众合唱检测（song_crowd_workflow）
     from .song_crowd_workflow import detect, place_crowd
     if medley:
@@ -480,11 +488,13 @@ def run(d, lyrics, out_dir, meta=None):
     for i, r in enumerate(shown):
         nxt = shown[i + 1]["s"] if i + 1 < len(shown) else r["e"] + 5
         r["show_e"] = min(max(r["e"] + HOLD, r["s"] + MIN_SHOW), nxt - 0.05)
-    pe = 0.0
+    previous_end = 0.0
     for r in shown:
-        r["show_s"] = max(pe + 0.05, r["s"] - LEAD, 0.0)
-        r["show_e"] = max(r["show_e"], r["show_s"] + 0.3)
-        pe = r["show_e"]
+        # Shift the calibrated interval once, before writing any subtitle format.
+        # At the start of the video preserve even cues that would fall before zero.
+        r["show_s"] = max(previous_end, r["s"] - LEAD)
+        r["show_e"] = max(r["show_s"] + 0.3, r["show_e"] - LEAD)
+        previous_end = r["show_e"] + 0.05
 
     lyr_srt, sp_srt = pysubs2.SSAFile(), pysubs2.SSAFile()
     for r in shown:
@@ -533,50 +543,17 @@ def run(d, lyrics, out_dir, meta=None):
     (out_dir / "lines.json").write_text(json.dumps(table, ensure_ascii=False, indent=1))
     prof = {"main": ly.main, "langs": sorted(set(ly.langs), key=ly.langs.count, reverse=True)[:3],
             "script": "cjk" if CJK.search(" ".join(lines)) else "latin", "heard_main": ly.main, "mismatch": False,
-            "reads": n_reads, **log}
+            "reads": n_reads, **log, "subtitle_lead_ms": round(LEAD * 1000)}
     (out_dir / "profile.json").write_text(json.dumps(prof, ensure_ascii=False, indent=1))
     for i, ws in enumerate(reads, 1):
         (out_dir / f"asr_words_{i}.json").write_text(json.dumps(ws, ensure_ascii=False, indent=0))
     return table, prof
 
 
-SEQ_MAX = 3   # 两句之间最多按顺序填几句
-
-
-def voiced_ratio(y, sr, a, b):
-    from workflow.live.gap_fill import voiced_ratio as vr
-    return vr(y, sr, a, b)
-
-
-def fill_by_order(occ, cells, ly, y=None, sr=16000):
-    """区间里文字走样、整句都没对上的：前后两次唱到的是 Genius 第 a、b 行，中间正好缺 1~SEQ_MAX 句，
-    中间又有听到的声音（没对上任何一句）→ 按时间均分给缺的几句，用 Genius 原文，标「顺序」。
-    （BZRP 3:08 听成「¿Quién es nombre…」= Claramente no es como suena；4:38 听成「La suegra y la vecina」= Con la prensa…）"""
-    used = {u for o in occ for u in o["cells"]}
-    out = []
-    for i, o in enumerate(occ):
-        out.append(o)
-        if i + 1 >= len(occ):
-            continue
-        n = occ[i + 1]
-        miss = [k for k in range(o["k"] + 1, n["k"]) if ly.key[k]]   # 纯语气词 / 和声行不填
-        if not 1 <= len(miss) <= SEQ_MAX:
-            continue
-        free = [u for u, c in enumerate(cells) if u not in used and o["e"] <= c["s"] < n["s"]]
-        t0, t1 = o["e"], n["s"]
-        # 空当要够唱这几句（每句 ≥ 1.2 s），而且有人声（听到了没对上的词，或者人声明显）
-        if t1 - t0 < 1.2 * len(miss) or not (free or (y is not None and voiced_ratio(y, sr, t0, t1) >= 0.3)):
-            continue
-        for j, k in enumerate(miss):
-            a, b = t0 + (t1 - t0) * j / len(miss), t0 + (t1 - t0) * (j + 1) / len(miss)
-            part = [u for u in free if a <= cells[u]["s"] < b]
-            cds = [max(cells[u]["cands"], key=lambda cd: len(cd["reads"])) for u in part]
-            out.append({"k": k, "cells": part, "toks": [], "filled": True, "coverage": 0.0, "sim": 0.0,
-                        "support": float(np.mean([len(cd["reads"]) for cd in cds])) if cds else 0.0, "cands": cds,
-                        "s": a + 0.1, "e": b - 0.1, "natural": True, "anchor": False,
-                        "seq": True, "between": True, "conf": 0.0,
-                        "heard": " ".join(dict.fromkeys(cd["surf"] for cd in cds)) or "（没听到）"})
-    return out
+def has_lyric_evidence(occurrence):
+    return occurrence["anchor"] or (
+        occurrence["coverage"] >= SHOW_MIN and occurrence["sim"] >= 0.75
+    )
 
 
 def key_of(text):

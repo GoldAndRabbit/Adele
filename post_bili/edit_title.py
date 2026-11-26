@@ -14,7 +14,7 @@ from workflow.bili_title import VERSION
 from workflow.live.paths import read_json, write_json
 
 
-def sync(directory, title, folder, *, receipt=None, session=None):
+def sync(directory, title, folder, *, receipt=None, session=None, expected_before=None):
     directory, folder = Path(directory), Path(folder)
     receipt = receipt or current_receipt(directory)
     if not receipt:
@@ -27,6 +27,8 @@ def sync(directory, title, folder, *, receipt=None, session=None):
     assert archive['bvid'] == receipt['bvid'] and archive['aid'] == receipt['aid']
     if archive.get('state') == -100:
         raise ValueError('稿件已删除，保留记录，不尝试修改')
+    if expected_before is not None and archive['title'] not in (expected_before, title):
+        raise ValueError('线上标题已变化，需重新核对')
     page = read_json(directory / 'post/bili_upload.json', {})
     candidates = [page.get('简介'), receipt.get('desc')]
     try:
@@ -40,6 +42,11 @@ def sync(directory, title, folder, *, receipt=None, session=None):
         write_json(original, before)
     record_path = folder / 'online-title-updates' / (receipt['bvid'] + '.json')
     record_path.parent.mkdir(exist_ok=True)
+    previous = read_json(record_path,{})
+    same_target = previous.get('title') == title
+    previous_started = previous.get('last_submit_started_at')
+    if same_target and not previous_started:
+        previous_started = datetime.fromtimestamp(record_path.stat().st_mtime,ZoneInfo('Asia/Shanghai')).isoformat()
     record = {'bvid':receipt['bvid'], 'aid':receipt['aid'], 'song':directory.name,
               'title':title, 'before_title':archive['title'], 'rule_version':VERSION,
               'description_sha256':hashlib.sha256(body.encode()).hexdigest(),
@@ -47,10 +54,16 @@ def sync(directory, title, folder, *, receipt=None, session=None):
     if archive['title'] != title:
         payload = edit_payload(before, receipt, body)
         payload['title'] = title
+        if 'subtitle' in before:
+            payload['subtitle'] = before['subtitle']
         if archive.get('desc_v2'):
             payload['desc_v2'] = archive['desc_v2']
             payload['desc_format_id'] = archive.get('desc_format_id', 9999)
         cookies = bili_cookies()
+        started_at = datetime.now(ZoneInfo('Asia/Shanghai')).isoformat()
+        record.update(attempt_count=(previous.get('attempt_count',1)+1 if same_target else 1),
+                      last_submit_started_at=started_at,
+                      first_submit_started_at=(previous.get('first_submit_started_at') or previous_started or started_at))
         record['status'] = 'submitting'
         write_json(record_path, record)
         response = http.post('https://member.bilibili.com/x/vu/web/edit',

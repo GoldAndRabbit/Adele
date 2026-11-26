@@ -5,17 +5,25 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>演唱会</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
-  <link rel="stylesheet" href="style.css?v=flow-layout-v2">
+  <link rel="stylesheet" href="style.css?v=music-tab">
 </head>
 <body>
   <header class="flow-header">
     <div class="flow-tabs" role="tablist" aria-label="流程">
       <button type="button" id="selection-tab" role="tab" aria-controls="selection-flow" aria-selected="false" tabindex="-1" data-flow="selection">选品流</button>
       <button type="button" id="workflow-tab" role="tab" aria-controls="app" aria-selected="true" data-flow="workflow">工作流</button>
+      <button type="button" id="cover-ab-tab" role="tab" aria-controls="cover-ab-flow" aria-selected="false" tabindex="-1" data-flow="cover-ab">封面选帧优化</button>
+      <button type="button" id="music-tab" role="tab" aria-controls="music-flow" aria-selected="false" tabindex="-1" data-flow="music">歌曲创作</button>
     </div>
   </header>
   <section id="selection-flow" class="selection-flow" role="tabpanel" aria-labelledby="selection-tab" hidden>
     <div class="empty">选品流内容待添加</div>
+  </section>
+  <section id="cover-ab-flow" class="cover-ab-flow" role="tabpanel" aria-labelledby="cover-ab-tab" hidden>
+    <div class="empty">打开后加载对比</div>
+  </section>
+  <section id="music-flow" class="music-flow" role="tabpanel" aria-labelledby="music-tab" hidden>
+    <iframe title="太原市歌 · 歌曲创作" data-src="http://127.0.0.1:8765/songs/taiyuan_city_song/" allow="clipboard-write"></iframe>
   </section>
   <div class="app" id="app" role="tabpanel" aria-labelledby="workflow-tab">
     <aside class="sidebar" id="sidebar">
@@ -45,9 +53,11 @@
       <section id="view"><div class="empty" role="status">正在加载审核资料…</div></section>
     </main>
   </div>
-  <script src="subs.js"></script>
-  <script src="portrait-browser.js?v=20261106-horizontal-caption-compact56"></script>
-  <script src="app.js?v=flow-layout-v2"></script>
-  <script src="selection-flow.js?v=local-preview-v1"></script>
+  <script src="subs.js?v=speech-period"></script>
+  <script src="portrait-browser.js?v=caption-band-spacing"></script>
+  <script src="app.js?v=music-tab"></script>
+  <script src="selection-captions.js?v=20261121-file-timing"></script>
+  <script src="selection-flow.js?v=status-progressive-v2"></script>
+  <script src="cover-ab.js?v=names"></script>
 </body>
 </html>

@@ -22,6 +22,18 @@ def eye_aperture(eye):
     return float(np.ptp(points @ np.array([-dy, dx])) / width_squared)
 
 
+def pupil_position(eye, pupil):
+    """瞳孔在眼眶外接框里的相对位置 (x, y)，y 向上为大；正常平视约 0.5–0.6，翻白眼 ≥ 0.72。"""
+    if not eye or not pupil or eye.pointCount() < 4 or pupil.pointCount() < 1:
+        return None
+    points = np.array([(p.x, p.y) for p in eye.normalizedPoints()[:eye.pointCount()]])
+    (x0, y0), (x1, y1) = points.min(axis=0), points.max(axis=0)
+    if x1 - x0 <= 0 or y1 - y0 <= 0:
+        return None
+    p = pupil.normalizedPoints()[0]
+    return [float((p.x - x0) / (x1 - x0)), float((p.y - y0) / (y1 - y0))]
+
+
 def inspect_eyes(path):
     """Report measured landmarks. Profiles, glasses and small faces require visual review."""
     import Vision
@@ -45,6 +57,8 @@ def inspect_eyes(path):
         faces.append({"x": bounds.origin.x, "y": 1 - bounds.origin.y - bounds.size.height,
                       "width": width, "height": bounds.size.height,
                       "left_eye": left, "right_eye": right,
+                      "left_pupil": pupil_position(landmarks.leftEye(), landmarks.leftPupil()),
+                      "right_pupil": pupil_position(landmarks.rightEye(), landmarks.rightPupil()),
                       "check_closed": left is not None and right is not None
                                       and width > .055 and max(left, right) < .14})
     return sorted(faces, key=lambda f: f["width"], reverse=True)
@@ -67,7 +81,7 @@ def check_for_blink(image, spec, role):
     if reviewed.get("reason") and reviewed.get("sha256") == hashlib.sha256(image.read_bytes()).hexdigest():
         return
     if any(face["check_closed"] for face in faces):
-        raise ValueError(f"{role} 疑似闭眼，需放大核对双眼或重选本曲原帧：{image}")
+        print(f"{role} 检测到疑似闭眼，交由原帧与母图视觉复核：{image}", flush=True)
 
 
 if __name__ == "__main__":

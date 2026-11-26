@@ -10,6 +10,7 @@ models/melband_roformer/mss（ZFTurbo/Music-Source-Separation-Training），权�
 """
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +18,25 @@ ROOT = Path(__file__).resolve().parent.parent
 MSS = ROOT / "models" / "melband_roformer" / "mss"
 CKPT = ROOT / "models" / "melband_roformer" / "MelBandRoformer.ckpt"
 CONFIG = MSS / "configs" / "KimberleyJensen" / "config_vocals_mel_band_roformer_kj.yaml"
+
+
+def stereo_input(audio, sr):
+    import librosa
+    import numpy as np
+    import soundfile as sf
+
+    channels = sf.info(audio).channels
+    if channels > 2:
+        # FFmpeg uses the stream layout (including center vocals and surrounds)
+        # to create the model input without modifying the source or its clock.
+        decoded = subprocess.check_output([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-map", "0:a:0",
+            "-ac", "2", "-ar", str(sr), "-f", "f32le", "pipe:1",
+        ])
+        print(f"人声分离输入：{channels} 声道混为立体声", flush=True)
+        return np.frombuffer(decoded, dtype="<f4").reshape(-1, 2).T.copy()
+    mix, _ = librosa.load(audio, sr=sr, mono=False)
+    return np.stack([mix, mix]) if mix.ndim == 1 else mix
 
 
 def main():
@@ -27,8 +47,6 @@ def main():
     a = p.parse_args()
 
     sys.path.insert(0, str(MSS))
-    import librosa
-    import numpy as np
     import soundfile as sf
     import torch
     from utils.model_utils import demix
@@ -41,9 +59,7 @@ def main():
     model = model.to(device).eval()
 
     sr = config.audio.sample_rate
-    mix, _ = librosa.load(a.audio, sr=sr, mono=False)
-    if mix.ndim == 1:
-        mix = np.stack([mix, mix])
+    mix = stereo_input(a.audio, sr)
     print(f"分离 {Path(a.audio).name}: {mix.shape[1] / sr:.1f}s @ {sr}Hz on {device}", flush=True)
     with torch.inference_mode():
         out = demix(config, model, torch.tensor(mix, dtype=torch.float32), device, "mel_band_roformer", pbar=True)

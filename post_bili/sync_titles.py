@@ -60,6 +60,18 @@ def edit_was_rejected(error):
     return '412 Client Error' in error and '/x/vu/web/edit' in error
 
 
+def unacknowledged_retry_allowed(proof,verification,submitted_at,current=None):
+    """Retry only an unacknowledged, idempotent edit after a full safe read."""
+    current=current or datetime.now(ZoneInfo('Asia/Shanghai'))
+    return (proof.get('status')=='submitting'
+            and proof.get('attempt_count',1)<3
+            and verification.get('status')=='pending_verification'
+            and verification.get('protected_fields_verified') is True
+            and verification.get('observed_state')==0
+            and verification.get('observed_title')==proof.get('before_title')
+            and current-submitted_at>=timedelta(minutes=30))
+
+
 def manifest(source, folder):
     path = folder / 'manifest.json'
     if path.exists():
@@ -106,6 +118,7 @@ def verify_only(row, folder, http):
     assert [v['cid'] for v in after['videos']] == [v['cid'] for v in baseline['videos']], '视频发生变化'
     if a['title'] != row['title']:
         return {**proof, 'status':'pending_verification', 'observed_title':a['title'], 'checked_at':now(),
+                'observed_state':a.get('state'),'protected_fields_verified':True,
                 'next_verify_after':(datetime.now(ZoneInfo('Asia/Shanghai'))+timedelta(minutes=30)).isoformat()}
     proof.update(status='verified', verified_at=now(), cover=a.get('cover'), cover43=a.get('cover43'),
                  cids=[v['cid'] for v in after['videos']])
@@ -220,11 +233,16 @@ def main():
                     proof = read_json(args.folder / 'online-title-updates' / (bv+'.json'),{})
                     if args.verify_only or proof.get('status') in ('submitting','accepted_pending_verification','pending_verification'):
                         result = verify_only(row,args.folder,http)
+                        proof_path=args.folder/'online-title-updates'/(bv+'.json')
+                        submitted_at=(datetime.fromisoformat(proof['last_submit_started_at']) if proof.get('last_submit_started_at')
+                                      else datetime.fromtimestamp(proof_path.stat().st_mtime,ZoneInfo('Asia/Shanghai')))
                         # A recorded HTTP 412 rejected the edit before acceptance.
                         # Confirm the original is still present before retrying.
-                        if (args.submit and not args.verify_only and proof.get('status') == 'submitting'
-                                and edit_was_rejected(results.get(bv,{}).get('error',''))
-                                and result.get('observed_title') == proof.get('before_title')):
+                        rejected=(proof.get('status')=='submitting'
+                                  and edit_was_rejected(results.get(bv,{}).get('error',''))
+                                  and result.get('observed_title')==proof.get('before_title'))
+                        if (args.submit and not args.verify_only and (rejected or
+                                unacknowledged_retry_allowed(proof,result,submitted_at))):
                             result = sync(row['path'],row['title'],args.folder,receipt=receipt,session=http)
                     else:
                         result = sync(row['path'],row['title'],args.folder,receipt=receipt,session=http)

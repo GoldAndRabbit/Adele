@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from post_bili import batch
 from post_bili.finalize_collection import finalize
-from post_bili.upload import bili_cookies, upload_cover, from_page
-from post_bili.receipt import current_receipt, video_identity, archive_stale_receipt
+from post_bili.upload import POSTING_RATE_LIMIT_EXIT, POSTING_STATE, bili_cookies, upload_cover, from_page
+from post_bili.receipt import current_receipt, video_identity, archive_stale_receipt, save_new_receipt
 from post_bili.edit_description import redacted_error
 from workflow.live.paths import Concert, read_json, write_json
 
@@ -140,7 +140,7 @@ def reconcile_submission(song, output=None, claimed=None, retired=()):
                    "video_identity": pending["video_identity"],
                    "recovery_evidence": {"archive_ctime": created,
                                          "attempt_started_at": pending["started_at"]}}
-        write_json(song / "post/publish.json", receipt)
+        save_new_receipt(song, receipt)
         claimed.setdefault(bvid, set()).add(str(song.resolve()))
         print(f"恢复线上投稿回执 {song.name} {bvid}", flush=True)
         return True
@@ -155,6 +155,9 @@ def submit_song(song, line="bda2"):
     if current_receipt(song):
         pending.unlink(missing_ok=True)
         return
+    prior = read_json(song / "post/publish.json", {})
+    if prior.get("bvid") or prior.get("aid"):
+        raise ValueError(f"{song.name} 已有稿件号，新成片须走原稿替换")
     archive_stale_receipt(song)
     if pending.exists():
         raise ValueError(f"{song.name} 上次结果待核对，先继续后续成品")
@@ -181,6 +184,10 @@ def upload_batch(songs, progress, save, line="bda2"):
                 (song / "post/bili_batch_pending").unlink(missing_ok=True)
             errors.pop(song.name, None)
         except (Exception, SystemExit) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode == POSTING_RATE_LIMIT_EXIT:
+                errors[song.name] = "投稿频率限制，待核对回执"
+                progress.update(status="cooldown", error="B 站限制投稿频率，已暂停本轮后续派工")
+                break
             errors[song.name] = str(error)
             print(f"单条 {song.name} 待处理，继续下一首：{error}", flush=True)
         save()
@@ -267,6 +274,10 @@ def run(plan_path, reconcile_only=False, line="bda2"):
             try:
                 progress.pop("error", None)
                 if not upload_batch(songs, progress, lambda: write_json(log, state), line=line):
+                    if progress.get("status") == "cooldown":
+                        write_json(log, state)
+                        print(progress["error"], flush=True)
+                        break
                     progress.update(status="needs_attention", error="部分稿件待核对或补投，队列继续后续批次")
                     write_json(log, state)
                     continue
@@ -288,10 +299,25 @@ def run(plan_path, reconcile_only=False, line="bda2"):
         print("本轮完成，查看 progress.json 核对合集与异常批次", flush=True)
 
 
+def wait_for_posting_cooldown():
+    """Wait on the shared, persisted Bilibili cooldown before opening the queue."""
+    until = read_json(POSTING_STATE, {}).get("cooldown_until", 0)
+    remaining = until - time.time()
+    if remaining > 0:
+        resume_at = datetime.fromtimestamp(until).strftime("%H:%M:%S")
+        print(f"B 站投稿队列将在 {resume_at} 冷却结束后继续", flush=True)
+    while remaining > 0:
+        time.sleep(min(60, remaining))
+        remaining = read_json(POSTING_STATE, {}).get("cooldown_until", 0) - time.time()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
     parser.add_argument("--reconcile-only", action="store_true")
+    parser.add_argument("--wait-for-rate-limit", action="store_true", help="等待当前冷却结束后继续原队列")
     parser.add_argument("--line", default="bda2", help="上传线路；默认 bda2，连接异常时可选其他 biliup 线路")
     args = parser.parse_args()
+    if args.wait_for_rate_limit and not args.reconcile_only:
+        wait_for_posting_cooldown()
     run(args.plan.resolve(), reconcile_only=args.reconcile_only, line=args.line)

@@ -1,15 +1,29 @@
 import tempfile
 import unittest
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
-from post_bili.sync_titles import manifest, pin_local, verify_no_edit_titles, eligible_rows, edit_was_rejected
+from post_bili.sync_titles import manifest, pin_local, verify_no_edit_titles, eligible_rows, edit_was_rejected, unacknowledged_retry_allowed
 from workflow.live.paths import read_json, write_json
 
 
 class CurrentBatchTitleScopeTests(unittest.TestCase):
+    def test_unacknowledged_title_edit_retries_require_old_open_state_and_full_protection_check(self):
+        current=datetime(2026,11,16,20,30,tzinfo=ZoneInfo('Asia/Shanghai'))
+        proof={'status':'submitting','before_title':'原标题'}
+        verified={'status':'pending_verification','observed_title':'原标题',
+                  'observed_state':0,'protected_fields_verified':True}
+        old=current-timedelta(minutes=31)
+        self.assertTrue(unacknowledged_retry_allowed(proof,verified,old,current))
+        self.assertFalse(unacknowledged_retry_allowed(proof,verified,current-timedelta(minutes=29),current))
+        self.assertFalse(unacknowledged_retry_allowed({**proof,'status':'accepted_pending_verification'},verified,old,current))
+        self.assertFalse(unacknowledged_retry_allowed({**proof,'attempt_count':3},verified,old,current))
+        self.assertFalse(unacknowledged_retry_allowed(proof,{**verified,'observed_title':'用户新标题'},old,current))
+        self.assertFalse(unacknowledged_retry_allowed(proof,{**verified,'observed_state':-30},old,current))
+        self.assertFalse(unacknowledged_retry_allowed(proof,{**verified,'protected_fields_verified':False},old,current))
+
     def test_blocked_query_is_not_evidence_that_the_previous_edit_was_rejected(self):
         self.assertFalse(edit_was_rejected('412 Client Error for url: https://member.bilibili.com/x/vupre/web/archive/view'))
         self.assertFalse(edit_was_rejected('Read timed out for url: https://member.bilibili.com/x/vu/web/edit'))

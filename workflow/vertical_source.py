@@ -44,11 +44,19 @@ def prepare(concert, item):
         if decoder:
             return prepare_browser(concert, item)
         start, end = selection["slice"]
+        # Indexed containers support accurate input seeking during transcoding.
+        # Preserve the existing timeline handling for broadcast transport streams.
+        seek = ["-ss", str(start)]
+        media_input = ["-i", str(source)]
+        if source.suffix.lower() in {".mp4", ".mkv", ".mov", ".m4v"}:
+            media_input = seek + media_input
+        else:
+            media_input += seek
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
             pending = Path(temporary) / "source.mp4"
             subprocess.run([
-                cover_ffmpeg(), "-nostdin", "-v", "error", "-i", str(source),
-                "-ss", str(start), "-t", str(end-start), "-map", "0:v:0", "-map", "0:a:0",
+                cover_ffmpeg(), "-nostdin", "-v", "error", *media_input,
+                "-t", str(end-start), "-map", "0:v:0", "-map", "0:a:0",
                 *(["-vf", "bwdif=mode=send_field:parity=tff:deint=all", "-r", "50"]
                   if selection.get("kind", "ts") == "ts" else []),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",

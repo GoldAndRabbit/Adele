@@ -9,8 +9,10 @@
   POST .../reveal_final    在 Finder 里定位这首的成品
 """
 
+import asyncio
 import hashlib
 import json
+import math
 import tempfile
 import re
 import shutil
@@ -24,23 +26,25 @@ from pathlib import Path
 from threading import Lock, Semaphore, Thread
 
 from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from workflow.templates import BILI_COVER_SIZES
 from workflow.vertical_post import posting_inputs, caption as vertical_post_caption, cover_attachment, replace_cover_selection, submission, SHANGHAI
 from workflow.subtitle_spelling import display_english
 from workflow.live import review  # noqa: E402
 from workflow.live.package import compact_cover_title, cover_candidates  # noqa: E402
 from workflow.letterbox import content_box, logo_corner  # noqa: E402
-from workflow.live.paths import CONCERTS, Concert, write_json  # noqa: E402
+from workflow.live.paths import CONCERTS, REVIEW_REVISION, Concert, write_json  # noqa: E402
 from server.metadata import read_json  # noqa: E402
+from workflow.youtube_identity import source_youtube_ids
 from server.library_order import track_dates  # noqa: E402
 from workflow.delivery_config import products_ready, render_platforms  # noqa: E402
 from workflow.live.singles import production_day  # noqa: E402
 
-from server.selection_preview import router as selection_preview_router
+from server.selection_preview import refined_song_assets, workflow_singles_index, router as selection_preview_router
 
 app = FastAPI(title="adele review")
 app.include_router(selection_preview_router)
@@ -73,6 +77,7 @@ def artist_slug(artist):
 
 HALFTIME_SLUG = "super_bowl_halftime"
 HALFTIME_TITLE = "历届超级碗中场秀"
+SELECTION_SINGLES = "selection_singles"
 
 
 GROUP_ARTIST_ALIASES = {"Giovanni Zarrella & Ricchi e Poveri": "Ricchi e Poveri"}
@@ -107,6 +112,45 @@ def visible_items(c):
     day = getattr(c, "review_day", None)
     return [it for it in c.items() if not it.get("review_hidden") and (not day or production_day(it) == day)
             and (not getattr(c, "single_collection", None) or single_group(it) == c.single_collection)]
+
+
+def library_projects():
+    for directory in sorted(CONCERTS.iterdir()) if CONCERTS.exists() else []:
+        source = Concert(directory.name)
+        if not source.info.is_file():
+            continue
+        info = read_json(source.info)
+        if info is not None and not info.get("selection_only") and not info.get("merged_into"):
+            yield source, info
+
+
+def standalone_single(source, info):
+    return (source.slug not in ("singles", SELECTION_SINGLES) and info.get("input_kind") == "single"
+            and not info.get("selection_only") and not info.get("merged_into"))
+
+
+def review_track_fields(source, item, slug):
+    name, title = item["name"], display_title(item)
+    if source.slug != slug and source.slug not in ("singles", SELECTION_SINGLES):
+        name = f"{source.slug}~{name}"
+        version = read_json(source.info, {}).get("title")
+        if version and version != title:
+            title = f"{title} · {version}"
+    return {"name": name, "title": title, **({"current_batch": True} if item.get("current_batch") else {})}
+
+
+def selection_library_entries(slug=None):
+    c = Concert(SELECTION_SINGLES)
+    candidates = [it for it in c.song_items() if not it.get("review_hidden")
+                  and (slug is None or artist_slug(group_artist(it)) == slug)]
+    if not candidates:
+        return
+    seen = set(workflow_singles_index(int(time.monotonic() // 30)))
+    for it in candidates:
+        identity = it.get("youtube_id")
+        if identity and identity not in seen:
+            seen.add(identity)
+            yield c, it
 
 
 def display_title(it):
@@ -200,6 +244,12 @@ def exp_data(d, ass_url):
     x = d / "subs"
     from workflow.live import asr_match
     from workflow.live.line_match import line_lang
+    from workflow.subtitle_presentation import speech_translation, strip_caption_end, trim_caption_punctuation
+    trim_trailing = trim_caption_punctuation(d)
+
+    def caption_key(text):
+        return strip_caption_end(display_english(re.sub(r"\s+", " ", text or "").strip()))
+
     prof = read_json(x / "profile.json", {}) or {}
     main = prof.get("main") or "en"
     xl = ass_lines(x / "lyrics.ass") if (x / "lyrics.ass").exists() else []
@@ -208,10 +258,10 @@ def exp_data(d, ass_url):
     xrows = []
     for r in read_json(x / "lines.json", []) or []:
         t = (r["start_ms"] or 0) / 1000
-        m = next((y for y in xl if abs(y["start"] - t) < 0.06 and display_english(y["orig"]) == display_english(r["text"])), None) if r["text"] else None
+        m = next((y for y in xl if abs(y["start"] - t) < 0.06 and caption_key(y["orig"]) == caption_key(r["text"])), None) if r["text"] else None
         lang = r.get("lang") or line_lang(r.get("text") or r.get("genius") or r.get("qwen") or "", main)
         xrows.append({**r, "lang": lang, "zh": m["zh"] if m else "", "start": t, "end": (r["end_ms"] or 0) / 1000})
-    have = lambda y: any(abs(r["start"] - y["start"]) < 0.15 and display_english(r["text"] or "") == display_english(y["orig"]) for r in xrows)   # 2.946 / 2.950 是同一句
+    have = lambda y: any(abs(r["start"] - y["start"]) < 0.15 and caption_key(r["text"]) == caption_key(y["orig"]) for r in xrows)
     note_events = [y for y in xl if y["style"] == "Note"]
     xl = [y for y in xl if y["style"] != "Note"]   # 顶部注释不是字幕行（逐句表格里挂在对应那句下面）
     for y in xl:   # 片头歌名（翻译时加的）和讲话：字幕文件里有、逐句数据里没有的
@@ -219,12 +269,13 @@ def exp_data(d, ass_url):
             xrows.append({"start_ms": round(y["start"] * 1000), "end_ms": round(y["end"] * 1000), "start": y["start"],
                           "end": y["end"], "genius": "", "qwen": "", "heard": "", "text": y["orig"], "zh": y["zh"],
                           "lang": "" if y["orig"].startswith("《") else line_lang(y["orig"], main),
-                          "verdict": "title", "removed": False, "speech": y["style"] != "Default",
-                          "style": "title" if y["orig"].startswith("《") else None, "credit": y.get("extra", ""),
+                          "verdict": "title" if y["orig"].startswith("《") else "ok",
+                          "removed": False, "speech": y["style"] == "Speech",
+                          "style": "title" if y["orig"].startswith("《") else y["style"].lower(), "credit": y.get("extra", ""),
                           "strategy": "片头歌名（歌名翻译）" if y["orig"].startswith("《") else "讲话"})
         elif y["style"] != "Default":   # 讲话行：逐句数据里有，补上中文
             for r in xrows:
-                if display_english(r["text"] or "") == display_english(y["orig"]) and abs(r["start"] - y["start"]) < 0.06:
+                if caption_key(r["text"]) == caption_key(y["orig"]) and abs(r["start"] - y["start"]) < 0.06:
                     r["zh"], r["speech"] = y["zh"], True
     # 歌曲中间的水印（workflow/song/watermark.py）也作为一行插进表格，方便对照时间和位置
     wm = read_json(d / "watermark.json", None) or {}
@@ -256,8 +307,8 @@ def exp_data(d, ass_url):
         notes = {int(k): v for k, v in tr.get("final_notes", tr.get("notes") or {}).items()}
         for r in xrows:
             # 原文比较前统一空白（日文歌词里有全角空格，字幕文件里是半角）
-            rt = display_english(re.sub(r"\s+", " ", r["text"] or "").strip())
-            m = next((u for u in tr["units"] if abs(u["start"] - (r["start_ms"] or 0)) < 60 and display_english(re.sub(r"\s+", " ", u["orig"]).strip()) == rt), None)
+            rt = caption_key(r["text"])
+            m = next((u for u in tr["units"] if abs(u["start"] - (r["start_ms"] or 0)) < 60 and caption_key(u["orig"]) == rt), None)
             if m:
                 r.update({"zh": m.get("v1", r.get("zh", "")), "zh2": m.get("v2_final", m.get("v2", "")), "zh_issues": m.get("issues", []),
                           "zh_locked": m.get("locked", False), "unit": m["i"], "note": notes.get(m["i"], ""),
@@ -276,6 +327,15 @@ def exp_data(d, ass_url):
     zh3_ass = ass_url.replace("lyrics.ass", "lyrics_poetic.ass") if (x / "lyrics_poetic.ass").exists() else None   # 诗意版
     for row in xrows:
         row["text"] = display_english(row["text"] or "")
+        if row.get("verdict") in ("title", "wm", "note") or row.get("crowdseg"):
+            continue
+        original = row["text"]
+        if trim_trailing:
+            row["text"] = strip_caption_end(original)
+        for lang in ("zh", "zh2", "zh3"):
+            if row.get(lang):
+                value = speech_translation(original, row[lang]) if row.get("speech") else row[lang]
+                row[lang] = strip_caption_end(value) if trim_trailing else value
     return {"rows": xrows, "ass": ass_url if (x / "lyrics.ass").exists() else None, "ass_literal": zh2_ass, "ass_poetic": zh3_ass,
             "zh3_model": tr.get("poetic_model"), "zh2_model": tr.get("model"), "profile": prof or None,
             "models": {"asr": asr_match.MODEL}}
@@ -287,7 +347,7 @@ def platform_covers_ready(directory):
              if m.get("file")}
     if not local:
         return False
-    required = {("bili-ai", "16x9"), ("bili-ai", "4x3"), ("douyin-ai", "3x4"), ("douyin-ai", "4x3")}
+    required = set(BILI_COVER_SIZES)
     by_master = {}
     for row in read_json(ai / "variants.json", []):
         master = row.get("master")
@@ -339,20 +399,28 @@ class ReviewSnapshot:
             return value
 
     def background_refresh(self, build, ttl):
+        global INDEX_GENERATION
+        previous = self.value
         try:
-            self.refresh(build, ttl)
+            if self.refresh(build, ttl) != previous:
+                # 扫描结果变了：通过 /api/library-events 让页面重新拉一次。
+                INDEX_GENERATION += 1
         finally:
             with self.lock:
                 self.refreshing = False
 
-    def get(self, build, ttl):
+    def get(self, build, ttl, force=False):
+        """先返回上次扫描的结果；过期（或 force）时在后台重扫，不让页面等外接盘。"""
         with self.lock:
             if self.value is None:
                 return self.refresh(build, ttl)
-            if time.monotonic() >= self.expires and not self.refreshing:
+            if (force or time.monotonic() >= self.expires) and not self.refreshing:
                 self.refreshing = True
                 Thread(target=self.background_refresh, args=(build, ttl), daemon=True).start()
             return self.value
+
+
+INDEX_GENERATION = 0
 
 
 @lru_cache(maxsize=256)
@@ -360,16 +428,30 @@ def review_snapshot(key):
     return ReviewSnapshot(key)
 
 
+@app.get("/api/library-events")
+async def library_events():
+    async def revisions():
+        previous = None
+        while True:
+            try:
+                version = str(REVIEW_REVISION.stat().st_mtime_ns)
+            except FileNotFoundError:
+                version = "0"
+            version += f":{INDEX_GENERATION}"
+            if version != previous:
+                yield f"data: {version}\n\n"
+                previous = version
+            await asyncio.sleep(2)
+    return StreamingResponse(revisions(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/api/concerts")
 def list_concerts(progress: bool = False):
-    snapshot = review_snapshot("concerts-order-v2")
-    if progress:
-        # Once per page reload, read all three progress columns AND the visible
-        # setlist together. Updating products alone left new covers and newly
-        # unhidden songs stuck in the persisted index (and browser localStorage).
-        # Metadata contents are version-cached; this does not load image bytes.
-        return snapshot.refresh(build_concert_index, 60)
-    return snapshot.get(build_concert_index, 60)
+    snapshot = review_snapshot("concerts-order-v3")
+    # progress=true（每次刷新页面）：立即返回上次的结果，同时后台重扫三列进度和曲目；
+    # 扫完有变化会经 /api/library-events 通知页面再拉。外接盘忙时整扫要一两分钟，不能让页面干等。
+    return snapshot.get(build_concert_index, 60, force=progress)
 
 
 def build_concert_index():
@@ -389,34 +471,47 @@ def build_concert_index():
                 "portrait_release_ready": bool(portrait_release(directory))}
 
     out = []
-    for p in sorted(CONCERTS.iterdir()) if CONCERTS.exists() else []:
-        if (p / "concert.json").exists():
-            c = Concert(p.name)
-            info = read_json(c.info)
-            browser_songs = set(read_json(c.dir / "browser_previews.json", {}).get("songs", []))
-            selected_sources = read_json(c.dir / "vertical_source.json", {}).get("songs", {})
-            if p.name == "singles":
-                groups = {}
-                for it in visible_items(c):
-                    if it["kind"] != "song":
-                        continue
-                    artist = group_artist(it)
-                    slug = single_group(it)
-                    event = slug == HALFTIME_SLUG
-                    group = groups.setdefault(slug, {"slug": slug, "title": HALFTIME_TITLE if event else artist,
-                                                     "artist": "" if event else artist,
-                                                     "kind": "event" if event else "artist", "tracks": [], "songs": 0})
-                    group["tracks"].append(track(c, it))
-                    group["songs"] += 1
-                for alias, artist in GROUP_ARTIST_ALIASES.items():
-                    if artist_slug(artist) in groups:
-                        groups[artist_slug(artist)].setdefault("aliases", []).append(artist_slug(alias))
-                out.extend(sorted(groups.values(), key=lambda group: (group["kind"] != "event", group["title"].casefold())))
-                continue
-            out.append({"slug": p.name, "title": concert_display_title(info, p.name, year_first=True), "artist": info.get("artist"),
-                        "date": info.get("date"), "fps": info.get("fps"), "songs": len(c.song_items()),
-                        **({"kind": "single"} if info.get("input_kind") == "single" else {}),
-                        "tracks": [track(c, it) for it in visible_items(c) if it["kind"] == "song"]})
+    groups = {}
+
+    def add_single(it, row, slug):
+        artist = group_artist(it)
+        event = slug == HALFTIME_SLUG
+        group = groups.setdefault(slug, {"slug": slug, "title": HALFTIME_TITLE if event else artist,
+                                         "artist": "" if event else artist,
+                                         "kind": "event" if event else "artist", "tracks": [], "songs": 0})
+        group["tracks"].append(row)
+        group["songs"] += 1
+
+    for c, info in library_projects():
+        browser_songs = set(read_json(c.dir / "browser_previews.json", {}).get("songs", []))
+        selected_sources = read_json(c.dir / "vertical_source.json", {}).get("songs", {})
+        items = [it for it in visible_items(c) if it["kind"] == "song"]
+        if c.slug == "singles" or standalone_single(c, info):
+            for it in items:
+                slug = single_group(it)
+                add_single(it, track(c, it) | review_track_fields(c, it, slug), slug)
+            continue
+        out.append({"slug": c.slug, "title": concert_display_title(info, c.slug, year_first=True), "artist": info.get("artist"),
+                    "date": info.get("date"), "fps": info.get("fps"), "songs": len(c.song_items()),
+                    "tracks": [track(c, it) for it in items]})
+    for c, it in selection_library_entries():
+        directory = c.song_dir(it)
+        row = {"name": it["name"], "title": display_title(it), "notes": it.get("notes"),
+               **track_dates(c, it), "fps": read_json(directory / "song.json", {}).get("fps"),
+               "portrait_preview_ready": bool(refined_song_assets(directory)), "selection_preview": True,
+               "platform_covers_ready": platform_covers_ready(directory),
+               "dual_products_ready": dual_products_ready(directory)}
+        add_single(it, row, artist_slug(group_artist(it)))
+    for alias, artist in GROUP_ARTIST_ALIASES.items():
+        if artist_slug(artist) in groups:
+            groups[artist_slug(artist)].setdefault("aliases", []).append(artist_slug(alias))
+    for group in groups.values():
+        if group["kind"] == "artist":
+            group["tracks"].sort(key=lambda row: (
+                not (row.get("current_batch") or row.get("selection_preview")), row["dual_products_ready"],
+                not row["portrait_preview_ready"] if row.get("selection_preview") else False,
+            ))
+    out.extend(sorted(groups.values(), key=lambda group: (group["kind"] != "event", group["title"].casefold())))
     concerts = sorted((row for row in out if not row.get("kind")),
                       key=lambda row: row.get("date") or "", reverse=True)
     rows = concerts + [row for row in out if row.get("kind")]
@@ -438,36 +533,101 @@ def concert_page_info(c, slug, info, songs):
     return info
 
 
+def review_song_entries(c, slug, songs=None):
+    songs = [it for it in visible_items(c) if it["kind"] == "song"] if songs is None else songs
+    if not getattr(c, "single_collection", None):
+        return [(c, it, None, None) for it in songs]
+    names = {it["name"] for it in songs}
+    entries = [(c, it, dual_products_ready(c.song_dir(it)), None) for it in songs]
+    for source, info in library_projects():
+        if standalone_single(source, info):
+            entries.extend((source, item, dual_products_ready(source.song_dir(item)), None)
+                           for item in visible_items(source)
+                           if item["kind"] == "song" and single_group(item) == slug)
+    if not slug.startswith("artist_"):
+        return entries
+    for source, item in selection_library_entries(slug):
+        if item["name"] in names:
+            continue
+        directory = source.song_dir(item)
+        entries.append((source, item, dual_products_ready(directory), bool(refined_song_assets(directory))))
+    entries.sort(key=lambda entry: (entry[3] is None and not entry[1].get("current_batch"), entry[2], entry[3] is False))
+    return entries
+
+
 @app.get("/api/concerts/{slug}")
 def get_concert(slug: str, navigation: bool = False):
-    """Keep navigation free of per-song asset scans; see the confirmed loading standard."""
+    """Read the setlist and the status needed for artist ordering."""
     c = concert(slug)
     seg = c.load("segments") or {}
-    segs = {s["name"]: s for s in seg.get("items", [])}
-    info = read_json(c.info)
+    info = read_json(c.info, {})
     items = visible_items(c)
     songs = [it for it in items if it["kind"] == "song"]
+    entries = review_song_entries(c, slug, songs)
+    rows = [(source, it, review_track_fields(source, it, slug), ready, refined)
+            for source, it, ready, refined in entries]
+    if getattr(c, "single_collection", None):
+        songs = [it for _, it, _, _ in entries]
+        item_rows = [{**fields, "idx": it["idx"], "kind": it["kind"]} for _, it, fields, _, _ in rows]
+    else:
+        item_rows = [{"idx": it["idx"], "name": it["name"], "title": display_title(it), "kind": it["kind"]}
+                     for it in items]
     info = concert_page_info(c, slug, info, songs)
+    navigation_flags = {
+        fields["name"]: {
+            "dual_products_ready": ready,
+            **({"subtitles_ready": refined, "selection_preview": True} if refined is not None else {}),
+        } for _, _, fields, ready, refined in rows if ready is not None
+    }
+    sources = {source.slug: source for source, _, _, _, _ in rows}
+    source_segments = {key: seg if key == c.slug else source.load("segments") or {}
+                       for key, source in sources.items()}
+    segments = {key: {s["name"]: s for s in data.get("items", [])}
+                for key, data in source_segments.items()}
+    source_policies = {key: read_json(source.dir / "vertical_source.json", {}).get("songs", {})
+                       for key, source in sources.items()}
+
+    def cut_duration(source, it):
+        name = it["name"]
+        policy = source_policies[source.slug].get(name, {})
+        segment = segments[source.slug].get(name, {})
+        span = policy.get("slice") or read_json(source.song_dir(it) / "song.json", {}).get("slice")
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            span = (segment.get("start"), segment.get("end"))
+        start, end = span
+        if all(isinstance(t, (int, float)) and math.isfinite(t) for t in span) and 0 <= start < end:
+            return end - start
+        return None
+
     if navigation:
         return {
             "slug": slug, "has_cover_pool": c.has_cover_pool, "info": info,
-            "items": [{"idx": it["idx"], "name": it["name"], "title": display_title(it),
-                       "kind": it["kind"]} for it in items],
-            "songs": [{"idx": it["idx"], "name": it["name"], "title": display_title(it),
-                       "artist": it.get("artist"), "notes": it.get("notes"),
-                       "start": segs.get(it["name"], {}).get("start"),
-                       "end": segs.get(it["name"], {}).get("end")} for it in songs],
+            "items": item_rows,
+            "songs": [{**fields, "idx": it["idx"], "artist": it.get("artist"), "notes": it.get("notes"),
+                       "start": segments[source.slug].get(it["name"], {}).get("start"),
+                       "end": segments[source.slug].get(it["name"], {}).get("end"),
+                       "cut_duration": cut_duration(source, it),
+                       **navigation_flags.get(fields["name"], {})} for source, it, fields, _, _ in rows],
             "gaps": seg.get("gaps", []),
         }
-    rv = review.load(c)
+    reviews = {key: review.load(source) for key, source in sources.items()
+               if key != SELECTION_SINGLES or key == c.slug}
     return {
-        "slug": slug, "has_cover_pool": c.has_cover_pool, "info": {k: info.get(k) for k in ("title", "artist", "date", "venue", "city", "tour", "duration",
+        "slug": slug, "has_cover_pool": c.has_cover_pool,
+        "info": {k: info.get(k) for k in ("title", "artist", "date", "venue", "city", "tour", "duration",
                                                          "fps", "width", "height", "audio_rate", "setlist_url")},
         # Archived media may live on a slow external mount. Listing the concert
         # only needs the link; opening media validates its target separately.
         "source": f"/media/{slug}/source.mp4" if c.source.is_symlink() or c.source.exists() else None,
-        "items": [{"idx": it["idx"], "name": it["name"], "title": display_title(it), "kind": it["kind"]} for it in items],
-        "songs": [song_summary(c, it, segs, rv) for it in songs],
+        "items": item_rows,
+        "songs": [
+            ({**fields, "artist": it.get("artist"), "notes": it.get("notes"),
+             "platform_covers_ready": platform_covers_ready(source.song_dir(it)),
+             **navigation_flags[fields["name"]]}
+            if refined is not None else song_summary(source, it, segments[source.slug], reviews[source.slug]) | fields)
+            | {"cut_duration": cut_duration(source, it)}
+            for source, it, fields, _, refined in rows
+        ],
         "gaps": seg.get("gaps", []),
     }
 
@@ -487,8 +647,21 @@ def ass_lines(path):
 
 @app.get("/api/concerts/{slug}/songs/{name}")
 def get_song(slug: str, name: str):
+    if slug.startswith("artist_") and name.startswith("youtube_"):
+        selection = next(((c, it) for c, it in selection_library_entries(slug) if it["name"] == name), None)
+        if selection:
+            return selection_song_preview(*selection)
     c = concert(slug)
-    it = song(c, name)
+    if getattr(c, "single_collection", None) and "~" in name:
+        source_slug, _, source_name = name.partition("~")
+        source = concert(source_slug)
+        it = song(source, source_name)
+        if (it["name"] != source_name or it.get("review_hidden") or single_group(it) != slug
+                or not standalone_single(source, read_json(source.info, {}))):
+            raise HTTPException(404, "没有这首歌")
+        c, slug, name = source, source_slug, source_name
+    else:
+        it = song(c, name)
     d = c.song_dir(it)
     segs = {s["name"]: s for s in (c.load("segments") or {}).get("items", [])}
     rv = review.load(c)
@@ -548,6 +721,8 @@ def get_song(slug: str, name: str):
     boundary_review = read_json(d / "reports/boundary_review.json", {})
     production_hold = read_json(c.dir / "production_hold.json", {})
     held = production_hold.get("active") and (not production_hold.get("songs") or name in production_hold["songs"])
+    is_single = c.slug == "singles" or read_json(c.info, {}).get("input_kind") == "single"
+    youtube_id = next(iter(source_youtube_ids(c, it)), None)
     return {
         **base,
         "concert": {"slug": slug, "has_cover_pool": c.has_cover_pool,
@@ -565,6 +740,9 @@ def get_song(slug: str, name: str):
         "originals": originals, "source_differences": differences,
         "source_note": info.get("source_note"),
         "source_format": original_format(c, d, info),
+        "is_single": is_single,
+        "youtube_id": youtube_id,
+        **({"youtube_metadata": selection_video_metadata(youtube_id)} if is_single and youtube_id else {}),
         "vertical_preview": None if info.get("preview_mode") == "browser" else portrait,
         "portrait_review": {"selected": selected_portrait_cover(d), "revision": current,
                             "covers": [{**r, "url": media_url(c, name, "vertical/" + r["file"])} for r in picks],
@@ -603,6 +781,44 @@ def get_song(slug: str, name: str):
         "logo_corner": logo_corner(d),   # 片源左上角有台标的场次放右上角
         "review_entry": rv["songs"].get(name, {}), "selected_cover_id": selected_id,
         "cover_selected": bool(rv["songs"].get(name, {}).get("cover")) or has_picked_cover(d),
+    }
+
+
+def selection_video_metadata(video_id):
+    catalog = read_json(ROOT / "web/selection-library.json", {})
+    video = next((video for artist in catalog.get("artists", []) for video in artist.get("videos", [])
+                  if video.get("video_id") == video_id), None)
+    if not video:
+        return {}
+    published = read_json(ROOT / "web/selection-dates.json", {}).get("videos", {}).get(video_id, {})
+    return {"views": video.get("views"), "views_as_of": catalog.get("fetched_date"),
+            "duration": video.get("duration"), "published_date": published.get("date")}
+
+
+def selection_song_preview(c, it):
+    directory = c.song_dir(it)
+    info = read_json(directory / "song.json", {})
+    data = {
+        "name": it["name"], "title": display_title(it), "artist": group_artist(it), "selection_preview": True,
+        "youtube_id": it["youtube_id"], "youtube_metadata": selection_video_metadata(it["youtube_id"]),
+        "source_format": original_format(c, directory, info),
+    }
+    assets = refined_song_assets(directory)
+    span = info.get("slice") or info.get("preview")
+    if not assets or not span:
+        return data
+    if assets["source"].name == "preview.mp4":
+        preview_span = info.get("preview") or span
+    else:
+        preview_span = span
+    name = it["name"]
+    return {
+        **data, "slice": span, "start": span[0], "end": span[1],
+        "preview": media_url(c, name, assets["source"].relative_to(directory).as_posix()),
+        "preview_span": preview_span, "preview_format": video_format(assets["source"]),
+        "ass": media_url(c, name, "subs/" + assets["ass"].name),
+        "exp": exp_data(directory, f"/media/{c.slug}/songs/{name}/subs/lyrics.ass"),
+        "watermark": read_json(directory / "watermark.json"),
     }
 
 
@@ -685,18 +901,33 @@ def post_cover_pool_assign(slug: str):
 @app.get("/api/concerts/{slug}/album_covers")
 def get_album_covers(slug: str, fresh: bool = False):
     c = concert(slug)
-    key = "album-" + hashlib.sha256(slug.encode()).hexdigest()
+    key = "album-bili-v1-" + hashlib.sha256(slug.encode()).hexdigest()
     snapshot = review_snapshot(key)
     build = lambda: build_album_covers(c, slug)
-    data = dict(snapshot.refresh(build, 10) if fresh else snapshot.get(build, 10))
+    data = dict(snapshot.get(build, 10, force=fresh))
     data["collection"] = collection_info(c, slug, data["title"])
     return data
 
 
-def collection_info(c, slug, title):
-    from workflow.bili_collection import COVER_LAYOUT_VERSION, candidates, cover_output_path, defaults, performance_description, storage_path
-    songs = [it for it in visible_items(c) if it["kind"] == "song"]
-    options = candidates(c, songs)
+def collection_candidates(entries, slug):
+    from workflow.bili_collection import candidates
+    options = []
+    for source, item, _, _ in entries:
+        fields = review_track_fields(source, item, slug)
+        for row in candidates(source, [item]):
+            url = media_url(source, item["name"], "covers/ai/" + row["file"])
+            if fields["name"] != item["name"]:
+                row["id"] = hashlib.sha256(f"{source.slug}:{row['id']}".encode()).hexdigest()[:24]
+                row.update(fields)
+            options.append({**row, "url": url})
+    return options
+
+
+def collection_info(c, slug, title, entries=None, options=None):
+    from workflow.bili_collection import COVER_LAYOUT_VERSION, cover_output_path, defaults, performance_description, storage_path
+    entries = review_song_entries(c, slug) if entries is None else entries
+    songs = [it for _, it, _, _ in entries]
+    options = collection_candidates(entries, slug) if options is None else options
     saved = read_json(storage_path(c, slug), {})
     if c.slug != "singles":
         original = read_json(c.info, {})
@@ -710,8 +941,7 @@ def collection_info(c, slug, title):
     selected = next((row for row in options if row["id"] == saved.get("source_id")), options[0] if options else None)
     info["source_id"] = selected["id"] if selected else None
     info["cover_path"] = str(cover_output_path(c, slug, selected, info["title"]).resolve()) if selected else None
-    info["sources"] = [{k: v for k, v in row.items() if k != "path"} |
-                       {"url": media_url(c, row["name"], "covers/ai/" + row["file"])} for row in options]
+    info["sources"] = [{k: v for k, v in row.items() if k != "path"} for row in options]
     version = hashlib.sha256((COVER_LAYOUT_VERSION + json.dumps(info, ensure_ascii=False, sort_keys=True)).encode()).hexdigest()[:16]
     info["cover_url"] = f"/api/concerts/{slug}/collection/cover?v={version}" if options else None
     return info
@@ -719,29 +949,33 @@ def collection_info(c, slug, title):
 
 @app.post("/api/concerts/{slug}/collection")
 def save_collection(slug: str, body: dict = Body(...)):
-    from workflow.bili_collection import candidates, storage_path, validate
+    from workflow.bili_collection import storage_path, validate
     c = concert(slug)
-    songs = [it for it in visible_items(c) if it["kind"] == "song"]
+    entries = review_song_entries(c, slug)
+    options = collection_candidates(entries, slug)
+    songs = [it for _, it, _, _ in entries]
     try:
         saved = read_json(storage_path(c, slug), {})
-        info = validate({**saved, **body}, candidates(c, songs))
+        info = validate({**saved, **body}, options)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     path = storage_path(c, slug)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, info)
     title = concert_page_info(c, slug, read_json(c.info), songs).get("title") or slug
-    return collection_info(c, slug, title)
+    return collection_info(c, slug, title, entries, options)
 
 
 @app.get("/api/concerts/{slug}/collection/cover")
 def collection_cover(slug: str, v: str = "", thumb: bool = False):
-    from workflow.bili_collection import candidates, cover_output_path, render_cover
+    from workflow.bili_collection import cover_output_path, render_cover
     c = concert(slug)
-    songs = [it for it in visible_items(c) if it["kind"] == "song"]
+    entries = review_song_entries(c, slug)
+    options = collection_candidates(entries, slug)
+    songs = [it for _, it, _, _ in entries]
     title = concert_page_info(c, slug, read_json(c.info), songs).get("title") or slug
-    info = collection_info(c, slug, title)
-    source = next((row for row in candidates(c, songs) if row["id"] == info["source_id"]), None)
+    info = collection_info(c, slug, title, entries, options)
+    source = next((row for row in options if row["id"] == info["source_id"]), None)
     if not source:
         raise HTTPException(404, "暂无可用的 B站 AI 横屏底图")
     output = cover_output_path(c, slug, source, info["title"])
@@ -752,21 +986,28 @@ def collection_cover(slug: str, v: str = "", thumb: bool = False):
 
 def build_album_covers(c, slug):
     rows = []
-    songs = [it for it in visible_items(c) if it["kind"] == "song"]
-    for number, it in enumerate(songs):
-        directory = c.song_dir(it) / "covers/ai"
+    entries = review_song_entries(c, slug)
+    for number, (source, it, _, _) in enumerate(entries):
+        directory = source.song_dir(it) / "covers/ai"
         masters = [row for row in read_json(directory / "masters.json", [])
-                   if row.get("model") and not re.search("seedream", " ".join(str(row.get(key, "")) for key in ("model", "label", "provider")), re.I)]
+                   if (row.get("model") or (row.get("review_hash") and row.get("artwork_method") == "source_with_ai"))
+                   and not re.search("seedream", " ".join(str(row.get(key, "")) for key in ("model", "label", "provider")), re.I)]
         variants = read_json(directory / "variants.json", [])
-        urls = {}
-        for platform, ratio in (("bili-ai", "16x9"), ("douyin-ai", "3x4")):
+        urls, updated = {}, ""
+        for platform, ratio in (("bili-ai", "16x9"), ("bili-ai", "4x3")):
             filename = next((v["file"] for m in masters for v in reversed(variants)
                              if v.get("master") == m.get("file") and v.get("platform") == platform
                              and v.get("ratio") == ratio and v.get("file") and (directory / v["file"]).is_file()), None)
-            urls[ratio] = media_url(c, it["name"], "covers/ai/" + filename) if filename else None
-        rows.append({"number": number, "name": it["name"], "title": compact_cover_title(c, it) if len(it["title"].split(" / ")) >= 3 else display_title(it),
-                     "url": urls["16x9"], "portrait_url": urls["3x4"]})
-    return {"covers": rows, "title": concert_page_info(c, slug, read_json(c.info), songs).get("title") or slug}
+            urls[ratio] = media_url(source, it["name"], "covers/ai/" + filename) if filename else None
+            if ratio == "16x9" and filename:   # 封面文件名带内容哈希，内容变了才会有新文件：它的写入时间就是封面更新时间
+                updated = datetime.fromtimestamp((directory / filename).stat().st_mtime).strftime("%y%m%d%H%M")
+        fields = review_track_fields(source, it, slug)
+        if fields["name"] == it["name"] and len(it["title"].split(" / ")) >= 3:
+            fields["title"] = compact_cover_title(source, it)
+        rows.append({"number": number, **fields, "url": urls["16x9"], "bili_4x3_url": urls["4x3"], "updated": updated})
+    songs = [it for _, it, _, _ in entries]
+    return {"covers": rows, "title": concert_page_info(c, slug, read_json(c.info), songs).get("title") or slug,
+            "artist_collection": slug.startswith("artist_")}
 
 
 @app.get("/api/concerts/{slug}/songs/{name}/cover_design")
@@ -899,51 +1140,88 @@ MEDIA_OK = {".mp4", ".ass", ".jpg", ".jpeg", ".png", ".webp"}
 FINAL_LABELS = {"hw_videotoolbox": "硬件编码 H.264 VideoToolbox（对比版）", "hevc_videotoolbox": "硬件编码 HEVC VideoToolbox（对比版）"}
 
 
-def original_format(c, d, info):
+def original_files(c, d, info):
     concert_info = read_json(c.info)
     candidates = [info.get("original_source_file"), info.get("source_file")]
     if c.slug == "singles":
         candidates.extend([d / "source.mp4", (d / "post").resolve().parent / "source.mp4"])
     else:
         candidates.extend([concert_info.get("original_source_file"), concert_info.get("source_file"), c.source])
-    for value in filter(None, candidates):
-        path = Path(value)
+    seen = set()
+    for choices in (candidates, concert_info.get("source_variants", [])):
+        for value in filter(None, choices):
+            path = Path(value)
+            try:
+                path = path.resolve()
+                if path in seen or not path.is_file():
+                    continue
+                stat = path.stat()
+                fmt = probe_original(path, stat.st_mtime_ns, stat.st_size)
+            except (OSError, ValueError, KeyError, ZeroDivisionError, subprocess.SubprocessError):
+                continue
+            seen.add(path)
+            yield path, {**fmt, "filename": path.name, "size_gb": round(stat.st_size / 1e9, 2)}
+            if choices is candidates:
+                break
+
+
+def original_format(c, d, info):
+    from urllib.parse import quote
+    files = [{**meta, "play_url": f"/api/concerts/{quote(c.slug, safe='')}/songs/{quote(d.name, safe='')}/original/{index}"}
+             for index, (_, meta) in enumerate(original_files(c, d, info))]
+    return {**files[0], "files": files} if files else {"resolution": "未知分辨率", "fps": "未知帧率", "audio": "未知音频格式"}
+
+
+@app.get("/api/concerts/{slug}/songs/{name}/original/{index}")
+async def play_original(slug: str, name: str, index: int, start: float = 0):
+    import math
+    c = concert(slug)
+    directory = c.song_dir(song(c, name))
+    files = list(original_files(c, directory, read_json(directory / "song.json", {})))
+    if not 0 <= index < len(files):
+        raise HTTPException(404, "原片不可用")
+    path, meta = files[index]
+    if not math.isfinite(start) or not 0 <= start <= meta["duration"]:
+        raise HTTPException(400, "播放位置超出原片范围")
+    if meta["native"]:
+        return FileResponse(path, media_type="video/mp4")
+    async def stream():
+        codec = ["-c:v", "copy"] if meta["video_codec"] == "h264" else ["-c:v", "h264_videotoolbox", "-b:v", "6M"]
+        proc = await asyncio.create_subprocess_exec(
+            shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg", "-nostdin", "-v", "error",
+            "-ss", str(start), "-i", str(path), "-map", "0:V:0", "-map", "0:a:0?",
+            *codec, "-c:a", "aac", "-ac", "2", "-movflags", "empty_moov+default_base_moof+frag_keyframe",
+            "-frag_duration", "1000000", "-f", "mp4", "pipe:1", stdout=asyncio.subprocess.PIPE)
         try:
-            stat = path.stat()
-            primary = {**probe_original(path, stat.st_mtime_ns, stat.st_size),
-                       "filename": path.resolve().name, "size_gb": round(stat.st_size / 1e9, 2)}
-            variants = [primary.copy()]
-            seen = {path.resolve()}
-            for extra in concert_info.get("source_variants", []):
-                alternate = Path(extra)
-                if alternate.resolve() in seen:
-                    continue
-                seen.add(alternate.resolve())
+            while chunk := await proc.stdout.read(65536):
+                yield chunk
+        finally:
+            if proc.returncode is None:
                 try:
-                    metadata = alternate.stat()
-                    variants.append({**probe_original(alternate, metadata.st_mtime_ns, metadata.st_size),
-                                     "filename": alternate.name, "size_gb": round(metadata.st_size / 1e9, 2)})
-                except (OSError, ValueError, KeyError, ZeroDivisionError, subprocess.SubprocessError):
-                    continue
-            return {**primary, "files": variants}
-        except (OSError, ValueError, KeyError, ZeroDivisionError, subprocess.SubprocessError):
-            continue
-    return {"resolution": "未知分辨率", "fps": "未知帧率", "audio": "未知音频格式"}
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.wait()
+    return StreamingResponse(stream(), media_type="video/mp4")
 
 
 @lru_cache(maxsize=256)
 def probe_original(path, mtime_ns, size):
     result = subprocess.check_output([shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe",
         "-v", "error", "-show_entries",
-        "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,field_order:stream_disposition=default",
+        "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,field_order:stream_disposition=default",
         "-of", "json", str(path)], timeout=6)
-    streams = json.loads(result).get("streams", [])
+    probe = json.loads(result)
+    streams = probe.get("streams", [])
     videos = [s for s in streams if s.get("codec_type") == "video"]
     audios = [s for s in streams if s.get("codec_type") == "audio"]
     video = next((s for s in videos if s.get("disposition", {}).get("default")), next(iter(videos), {}))
     scan = "i" if video.get("field_order") in ("tt", "bb", "tb", "bt") else "p"
     fps = next((video[k] for k in ("avg_frame_rate", "r_frame_rate") if video.get(k) not in (None, "0/0", "0")), None)
     return {
+        "duration": float(probe.get("format", {}).get("duration") or 0),
+        "video_codec": video.get("codec_name"),
+        "native": path.suffix.lower() in (".mp4", ".m4v") and video.get("codec_name") == "h264" and all(a.get("codec_name") == "aac" for a in audios),
         "resolution": f"{min(video['width'], video['height'])}{scan}" if video.get("height") else "未知分辨率",
         "fps": f"{float(Fraction(fps)):.2f}".rstrip("0").rstrip(".") + " fps" if fps else "未知帧率",
         "audio": " / ".join(dict.fromkeys(s["codec_name"].upper() for s in audios if s.get("codec_name"))) or "无音轨",
@@ -1000,7 +1278,16 @@ def product_data(c, name, directory):
             continue
         items.append({**item, "url": media_url(c, name, "products/" + file),
                       "bytes": path.stat().st_size, "path": str(path.resolve())})
-    return {**manifest, "items": items}
+    cert = read_json(directory / "products/policy.json", {}).get("content_check", {}) if items else {}
+    revision = cert.get("fingerprint")
+    inputs_changed = False
+    if revision and cert.get("mode") == "prepared_preview":
+        from workflow.content_check import ContentCheckFailed, prepared_report
+        try:
+            inputs_changed = revision != prepared_report(c, c.item(name))["fingerprint"]
+        except (OSError, ValueError, ContentCheckFailed):
+            pass
+    return {**manifest, "items": items, "inputs_changed": inputs_changed}
 
 
 def media_url(c, name, rel):
@@ -1067,6 +1354,72 @@ def reveal_final(slug: str, name: str, file: str = ""):
     if subprocess.run(["open", "-R", str(path.resolve())]).returncode:
         raise HTTPException(500, "Finder 未能打开成片目录")
     return {"ok": True}
+
+
+def cover_ab_run(run_id):
+    from workflow import cover_frame_ab
+    try:
+        return cover_frame_ab.run_dir(run_id)
+    except ValueError as error:
+        raise HTTPException(404, str(error))
+
+
+@app.get("/api/cover_frame_ab/runs")
+def cover_frame_ab_runs():
+    """封面选帧优化：每次对比一条记录（目录名 yymmddhhmm），新的在前。只读，数据在 work/cover_ab。"""
+    from workflow import cover_frame_ab
+    return {"runs": cover_frame_ab.list_runs()}
+
+
+@app.get("/api/cover_frame_ab/{run_id}")
+def cover_frame_ab(run_id: str):
+    """一次对比的清单。只读 songs.json 和汇总 index.json 两个文件，不逐首读 rank.json。"""
+    d = cover_ab_run(run_id)
+    songs = read_json(d / "songs.json", []) or []
+    index = read_json(d / "index.json", {}) or {}
+    items = []
+    for i, s in enumerate(songs):
+        row = {"index": i, "slug": s["slug"], "artist": s.get("artist") or "", "title": s["title"],
+               "show": s.get("show") or s["slug"], "old_time": s["history_time"], "done": False}
+        got = index.get(f"{s['slug']}/{s['name']}")
+        if got:
+            row.update(done=True, new_time=got.get("new_time"), tier=got.get("tier", ""), borrowed=got.get("borrowed"),
+                       reason=got.get("reason", ""), v=got.get("v", ""), cands=bool(got.get("cands")), has=got.get("has"))
+        items.append(row)
+    meta = read_json(d / "run.json", {}) or {}
+    return {"id": run_id, "kind": meta.get("kind", "frames"), "columns": meta.get("columns"), "prompt": meta.get("prompt", ""),
+            "name": meta.get("name", ""), "note": meta.get("note", ""), "created": meta.get("created", ""), "items": items,
+            "total": len(items), "done": sum(r["done"] for r in items)}
+
+
+@app.get("/api/cover_frame_ab/{run_id}/{index}/candidates")
+def cover_frame_ab_candidates(run_id: str, index: int):
+    """这首的全部候选帧说明（拼图 cands.jpg 里每格对应 items 的一项）。旧记录的中间截帧已清理，没有这份数据。"""
+    d = cover_ab_run(run_id)
+    songs = read_json(d / "songs.json", []) or []
+    if not 0 <= index < len(songs):
+        raise HTTPException(404)
+    s = songs[index]
+    data = read_json(d / s["slug"] / s["name"] / "cands.json")
+    if not data:
+        raise HTTPException(404, "这首没有保留候选帧")
+    return data
+
+
+@app.get("/api/cover_frame_ab/{run_id}/{index}/{which}.jpg")
+def cover_frame_ab_image(run_id: str, index: int, which: str, v: str = "", full: bool = False):
+    d = cover_ab_run(run_id)
+    songs = read_json(d / "songs.json", []) or []
+    if which not in ("old", "new", "cands", "src", "hd", "oil") or not 0 <= index < len(songs):
+        raise HTTPException(404)
+    s = songs[index]
+    folder = d / s["slug"] / s["name"]
+    f = folder / ("cands.jpg" if which == "cands" else f"ab_{which}_full.jpg" if full and (folder / f"ab_{which}_full.jpg").is_file() else f"ab_{which}.jpg")
+    if not f.is_file():
+        raise HTTPException(404, "这首还没跑完")
+    # 页面地址带了这首完成时的版本号（v=0 表示还没跑完）：同一个地址的内容不会再变，浏览器可以长期缓存
+    cache = "private, max-age=31536000, immutable" if v and v != "0" else "no-cache"
+    return FileResponse(f, headers={"Cache-Control": cache})
 
 
 @app.get("/media/{slug}/{path:path}")

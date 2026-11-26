@@ -1,3 +1,17 @@
+function previewTitleCue(cue) {
+  return cue.start === 0 && cue.orig.startsWith('《');
+}
+
+function previewSpeechStyles(style, speechColor) {
+  return {Default: style, Speech: {...style, color: speechColor || SPEECH_SUBTITLE_COLOR}};
+}
+
+function previewTitleEvent(cue, size) {
+  return {start:cue.start, end:cue.end, style:'Default', lines:[
+    {text:cue.orig, size}, {text:cue.zh, size:size * .85}, {text:cue.extra, size:size * .65}
+  ]};
+}
+
 function applyPreviewCrop(video, box) {
   if (!box || (box.w === 1 && box.h === 1)) {
     video.style.aspectRatio = 'auto 16 / 9';
@@ -36,13 +50,13 @@ function browserPortrait(data) {
   let frame=0, decodedFrame=0, disposed=false;
   const hasVideoFrames = typeof video.requestVideoFrameCallback === "function";
   let lastClock = "";
-  const captions=(data.captions||[]).filter(e=>e.style!=='Note' && !e.orig.startsWith('《'));
+  const captions=(data.captions||[]).filter(e=>e.style!=='Note');
   // Use the exact same DOM renderer, font metrics and black stroke as horizontal subtitles.
   const settings=data.style;
   const style={size:settings.english_size,color:settings.subtitle_color,outline:settings.subtitle_outline,marginL:72,marginR:72,marginV:settings.subtitle_y,align:8,box:null};
-  const captionAss={playResX:1080,playResY:1920,styles:{Default:style,Note:previewNoteStyle(settings.annotation,'portrait',656)},events:[]};
+  const captionAss={playResX:1080,playResY:1920,styles:{...previewSpeechStyles(style, settings.speech_color),Note:previewNoteStyle(settings.annotation,'portrait',656)},events:[]};
   const subtitleRenderer=new SubRenderer(stage,captionAss);
-  const events=captions.map(cue=>({start:cue.start,end:cue.end,style:'Default',lines:[
+  const events=captions.map(cue=>previewTitleCue(cue) ? previewTitleEvent(cue, settings.english_size) : ({start:cue.start,end:cue.end,style:cue.style === 'Speech' ? 'Speech' : 'Default',lines:[
     {text:(cue.zh||'').replace(/[♪♫♬🎵🎶]/gu,'').trim(),size:settings.chinese_size},
     {text:cue.orig,size:settings.english_size}
   ]}));
@@ -157,20 +171,20 @@ function horizontalCaptionBand(video, data) {
   const el = h('div', {class:'stage horizontal-caption-stage'}, picture, band);
   const ctx = canvas.getContext('2d');
   const style = {size:60, color:'#FFFFFF', outline:3, marginL:36, marginR:36, marginV:24, align:2, box:null};
-  const english = new SubRenderer(picture, {playResX:1920, playResY:1080, styles:{Default:style}, events:[]});
-  const chinese = new SubRenderer(band, {playResX:1920, playResY:56,
-    styles:{Default:{...style, align:8, marginV:-22}}, events:[]});
+  const english = new SubRenderer(picture, {playResX:1920, playResY:1080, styles:previewSpeechStyles(style, data.style.speech_color), events:[]});
+  const chinese = new SubRenderer(band, {playResX:1920, playResY:68,
+    styles:previewSpeechStyles({...style, align:8, marginV:2}, data.style.speech_color), events:[]});
   const notes = previewNotes(data);
   const noteRenderer = new SubRenderer(el, {playResX:1920, playResY:1136, styles:{
     Note:previewNoteStyle(data.style.annotation,'landscape',0)
   }, events:notes});
-  const cues = (data.captions || []).filter(c => c.style !== 'Note' && !c.orig.startsWith('《'));
+  const cues = (data.captions || []).filter(c => c.style !== 'Note');
   let frame = 0, disposed = false;
   let englishCues = [], chineseCues = [];
   function caption(cue, text, renderer, width) {
     text = text.replace(/\s*\n\s*/g, ' ').trim();
     const size = 60 * Math.min(1, (width * 1848 / 1920) / Math.max(1, renderer.width(text, 60)));
-    return {start:cue.start, end:cue.end, style:'Default', lines:[{text, size}]};
+    return {start:cue.start, end:cue.end, style:cue.style === 'Speech' ? 'Speech' : 'Default', lines:[{text, size}]};
   }
   function draw() {
     if (disposed) return;
@@ -188,10 +202,10 @@ function horizontalCaptionBand(video, data) {
   }
   function layout() {
     english.layout(picture.clientWidth, picture.clientHeight, Number(video.style.aspectRatio) || video.videoWidth / video.videoHeight || 16/9);
-    chinese.layout(band.clientWidth, band.clientHeight, 1920/56);
+    chinese.layout(band.clientWidth, band.clientHeight, 1920/68);
     noteRenderer.layout(el.clientWidth, el.clientHeight, el.clientWidth/el.clientHeight);
-    englishCues = cues.map(c => caption(c, c.orig, english, picture.clientWidth));
-    chineseCues = cues.map(c => caption(c, (c.zh || '').replace(/[♪♫♬🎵🎶]/gu, ''), chinese, band.clientWidth));
+    englishCues = cues.map(c => previewTitleCue(c) ? previewTitleEvent(c, style.size) : caption(c, c.orig, english, picture.clientWidth));
+    chineseCues = cues.filter(c => !previewTitleCue(c)).map(c => caption(c, (c.zh || '').replace(/[♪♫♬🎵🎶]/gu, ''), chinese, band.clientWidth));
     // A resize can change fitted font sizes even when the active cue is unchanged.
     english.key = chinese.key = null;
     draw();

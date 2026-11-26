@@ -86,6 +86,14 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
     if "简介" in bili:
         posting_draft["bili_intro"] = bili["简介"]
     dy = submission(posting_draft, event, artist)
+    from workflow.ai_cover import confirmed_cover_copy
+    from workflow.templates import relayout_cover_text
+    try:
+        cover_subtitle = relayout_cover_text(confirmed_cover_copy(concert, item))
+    except ValueError:
+        # A draft can be reviewed before its cover credit has been completed.
+        cover_subtitle = None
+    dy["cover_subtitle"] = cover_subtitle
     selected = read_json(directory / "vertical/selected.json", {}).get("cover")
     dy.update(paths["douyin"], selected_cover=cover_attachment(directory, selected))
     released = active_cover_set(directory)
@@ -103,6 +111,7 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
             selected["name"] = Path(selected["path"]).name
         dy["selected_cover"] = selected
     if bili:
+        bili["封面第二行文案"] = cover_subtitle
         details = dict(paths["bilibili"])
         video = details.pop("input_video_path")
         if video:

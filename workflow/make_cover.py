@@ -23,6 +23,10 @@ import regex
 from pathlib import Path
 
 import numpy as np
+if __package__:
+    from .templates import COVER_CREDIT_SAFE_BOTTOM, COVER_CREDIT_SHIFTS, cover_credit_font_size
+else:
+    from templates import COVER_CREDIT_SAFE_BOTTOM, COVER_CREDIT_SHIFTS, cover_credit_font_size
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 if __package__:
@@ -982,7 +986,9 @@ def fit_width(text, key, target_w, max_size):
     return font(key, lo)
 
 
-def compact_credit_layout(title, subtitle, title_key, width, height, bottom_fraction=None):
+def compact_credit_layout(title, subtitle, title_key, width, height, bottom_fraction=None,
+                          *, faces=(), protected_boxes=(), requested_offset=None, review=None,
+                          single_line_title=False):
     """Fit by visible ink and anchor the credit block above the bottom safe margin."""
     edge = min(width, height)
     target = int(width * .89)
@@ -991,7 +997,7 @@ def compact_credit_layout(title, subtitle, title_key, width, height, bottom_frac
     tf = fit_width(title, title_key, target, limit)
     words = re.findall(r"[\w]+(?:[.’'\-][\w]+)*", title)
     short_phrase = len(words) <= 3 and not re.search(r"[\u3400-\u9fff]", title)
-    if not short_phrase and tf.size < edge * .07:
+    if not single_line_title and not short_phrase and tf.size < edge * .14:
         # Prefer a break between medley titles when it gives a balanced result.
         splits = list(re.finditer(r"\s+/\s+|\s+|(?<=[\u3400-\u9fff])(?=[\u3400-\u9fff])", title))
         probe = font(title_key, 64)
@@ -1011,6 +1017,9 @@ def compact_credit_layout(title, subtitle, title_key, width, height, bottom_frac
                 best = widest, song_parts
         if best:
             candidates = best[1]
+            if " (" in title:
+                lead, rest = title.split(" (", 1)
+                candidates = [lead, "(" + rest]
             cap = min(limit, int(height * .125))
             pair_font = min((fit_width(line, title_key, target, cap) for line in candidates),
                             key=lambda f: f.size)
@@ -1022,18 +1031,68 @@ def compact_credit_layout(title, subtitle, title_key, width, height, bottom_frac
     placements = []
     ink = [tf.getbbox(line, anchor="ms") for line in lines]
     if subtitle:
-        title_height = max(box[3] - box[1] for box in ink)
-        sf = fit_width(subtitle, "sub", target, round(edge * .062))
+        sf = fit_width(subtitle, "sub", target, cover_credit_font_size(width, height))
         box = sf.getbbox(subtitle, anchor="ms")
-        if box[3] - box[1] > title_height * .64:
-            sf = sf.font_variant(size=max(1, int(sf.size * title_height * .64 / (box[3] - box[1]))))
-            box = sf.getbbox(subtitle, anchor="ms")
         placements.append((subtitle, sf, bottom - box[3], .045, 0))
         bottom -= box[3] - box[1] + round(edge * .020)
     for line, box in reversed(list(zip(lines, ink))):
         placements.append((line, tf, bottom - box[3], .035, 0))
         bottom -= box[3] - box[1] + round(tf.size * .16)
-    return list(reversed(placements))
+    placements = list(reversed(placements))
+    return position_credit_block(placements, width, height, len(lines), faces=faces,
+                                 protected_boxes=protected_boxes, requested_offset=requested_offset,
+                                 review=review)
+
+
+def position_credit_block(placements, width, height, title_lines, *, faces=(),
+                          protected_boxes=(), requested_offset=None, review=None):
+    """Shift only to improve protected-area clearance; reserve the bottom 15%."""
+    def bounds(entry):
+        text, face, baseline, stroke, tracking = entry
+        left, top, right, bottom = face.getbbox(text, anchor="ms")
+        # Outline, shadow displacement and three blur radii; keep this whole
+        # visible envelope out of the platform's lower overlay area.
+        pad = math.ceil(max(2, int(face.size * stroke)) * 6.1)
+        return width/2+left-pad, baseline+top-pad, width/2+right+pad, baseline+bottom+pad
+
+    boxes = [bounds(entry) for entry in placements]
+    protected = [tuple(float(value) for value in box)
+                 for box in (*faces, *protected_boxes)]  # Pixel x,y,w,h; JSON-safe numbers.
+    def overlap(offset):
+        return sum(max(0, min(right, x+w)-max(left, x)) *
+                   max(0, min(bottom+offset, y+h)-max(top+offset, y))
+                   for left, top, right, bottom in boxes for x, y, w, h in protected)
+
+    safe_bottom = round(height * COVER_CREDIT_SAFE_BOTTOM)
+    correction = min(0, safe_bottom - max(box[3] for box in boxes))
+    available = max(0, safe_bottom-max(box[3] for box in boxes)-correction)
+    scale = height / 1080
+    cap = round(max(COVER_CREDIT_SHIFTS) * scale)
+    offset = correction
+    reason = "safe_bottom_clamped" if correction else "default"
+    if requested_offset is not None:
+        if not math.isfinite(requested_offset) or requested_offset < 0:
+            raise ValueError("Cover credit offset must be a non-negative finite pixel value")
+        proposed = correction + min(round(requested_offset * scale), cap, available)
+        if overlap(proposed) <= overlap(correction):
+            offset, reason = proposed, "reviewed_offset"
+        else:
+            reason = "offset_would_worsen_occlusion"
+    elif (title_lines > 1 or protected_boxes) and overlap(correction) > 0:
+        candidates = sorted({correction, *(correction + min(round(step*scale), available)
+                                          for step in COVER_CREDIT_SHIFTS)})
+        offset = min(candidates, key=lambda candidate: (overlap(candidate), candidate))
+        if offset > correction:
+            reason = "multiline_occlusion_improved"
+    if review is not None:
+        review.update(title_lines=title_lines, subtitle_font=placements[-1][1].size,
+                      target_subtitle_font=cover_credit_font_size(width, height),
+                      offset_px=offset, requested_offset_1080=requested_offset, reason=reason,
+                      safe_bottom_px=safe_bottom, protected_overlap=overlap(offset),
+                      needs_visual_review=(overlap(offset) > 0 or
+                          placements[-1][1].size < cover_credit_font_size(width, height)))
+    return [(text, face, baseline+offset, stroke, tracking)
+            for text, face, baseline, stroke, tracking in placements]
 
 
 def draw_text_tracked(canvas, cx, y, text, fnt, tracking, stroke):
@@ -1284,7 +1343,13 @@ def compose(frame, a):
 
     compact = getattr(a, "compact_credits", False)
     if compact:
-        for line, face, baseline, stroke, tracking in compact_credit_layout(a.title, subtitle, title_key, cw, ch, getattr(a, "credit_bottom_fraction", None)):
+        a.credit_layout_review = {}
+        for line, face, baseline, stroke, tracking in compact_credit_layout(
+                a.title, subtitle, title_key, cw, ch, getattr(a, "credit_bottom_fraction", None),
+                faces=faces if getattr(a, "preserve_artwork", False) else layout_faces(frame),
+                protected_boxes=getattr(a, "credit_protected_boxes", ()),
+                requested_offset=getattr(a, "credit_offset_px", None), review=a.credit_layout_review,
+                single_line_title=getattr(a, 'single_line_title', False)):
             draw_text_tracked(canvas, cw / 2, baseline, line, face, tracking, stroke)
         return canvas.convert("RGB")
     title_stroke = .06

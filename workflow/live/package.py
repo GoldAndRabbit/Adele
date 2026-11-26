@@ -41,18 +41,20 @@ def cover_candidates(d):
     if not cdir.exists():
         return []
     reconstructed = read_json(cdir / "reconstructed.json", {}) or {}
+    names = sorted(f.name for f in cdir.iterdir())   # 外接盘上 listdir 慢，只列一次
+    present = set(names)
     times = {}
-    for f in cdir.iterdir():
-        m = FRAME_RE.match(f.name)
+    for name in names:
+        m = FRAME_RE.match(name)
         if m:
             times[f"{m[1] or 'cover'}_{m[2]}"] = float(m[3])
     out = []
-    for f in sorted(cdir.iterdir()):
-        m = COVER_RE.match(f.name)
+    for name in names:
+        m = COVER_RE.match(name)
         if m:
             cid = f"{m[1]}_{m[2]}"
-            f43 = cdir / f"{cid}_4x3.jpg"
-            out.append({"id": cid, "file": f"covers/{f.name}", "file_4x3": f"covers/{f43.name}" if f43.exists() else None,
+            f43 = f"{cid}_4x3.jpg"
+            out.append({"id": cid, "file": f"covers/{name}", "file_4x3": f"covers/{f43}" if f43 in present else None,
                         "t": times.get(cid), "reconstructed": cid in reconstructed})
     order = {"closeup": 0, "half": 1, "full": 2, "cover": 3}   # 特写、半身、全身，按清晰度补的放最后
     out.sort(key=lambda x: (order.get(x["id"].split("_")[0], 9), x["id"]))
@@ -155,9 +157,16 @@ def draft_meta(c, it, seg, a):
                 )
     if dst.exists() and not a.force and complete:
         draft = existing
+        from workflow.artist_credit import resolved_chinese_artist
+        cast = draft.get('song') or {}
+        chinese = resolved_chinese_artist(d, cast.get('artist'), it.get('artist') or read_json(c.info).get('artist'), cast.get('artist_zh'))
+        if chinese != cast.get('artist_zh'):
+            draft['song'] = {**cast, 'artist_zh': chinese}
+            write_json(dst, draft)
         if not valid_tags(draft.get("tags")):
             from workflow.make_meta import generate_tags
-            draft["tags"] = generate_tags(json.dumps({"song": draft.get("song"), "performance": draft.get("performance")}, ensure_ascii=False), draft.get("tags", []))
+            draft["tags"] = generate_tags(draft.get("tags"), cast.get("artist"), it.get("title"),
+                                          (draft.get("performance") or {}).get("event"))
             write_json(dst, draft)
         if draft.get("title") != post_title(c, it) or draft.get("intro_text") != description(draft):
             draft["title"] = post_title(c, it)
@@ -170,6 +179,7 @@ def draft_meta(c, it, seg, a):
     lang = "、".join(LANG_ZH.get(x, "原文") for x in (song.get("langs") or [song.get("lang", "en")]))
     songs = c.song_items()
     pos = next(i for i, x in enumerate(songs, 1) if x["name"] == it["name"])
+    single = info.get('input_kind') == 'single' or c.slug == 'singles'
     facts = {
         "演唱会": info.get("title"), "艺人": info.get("artist"), "巡演": info.get("tour"),
         "日期": info.get("date"), "场馆": info.get("venue"), "城市": info.get("city"),
@@ -179,15 +189,30 @@ def draft_meta(c, it, seg, a):
         "转播": info.get("broadcast"),
         "Genius 歌曲信息（发行日期、原唱、合作艺人）": [x for x in song.get("genius", []) if x],
     }
-    user = ("原视频信息（整场演唱会中的一首，以下是全部可用事实）：\n" + json.dumps(facts, ensure_ascii=False, indent=2)
+    if single:
+        source_meta = read_json(c.dir / 'download/meta.json', {})
+        facts.pop('本场第几首', None)
+        facts['素材名称'] = facts.pop('演唱会')
+        facts['视频原标题'] = source_meta.get('title') or info.get('video_title')
+        facts['来源频道'] = source_meta.get('channel')
+        facts['视频发布日期（不等于歌曲发行或演出日期）'] = source_meta.get('upload_date') or info.get('youtube_upload_date')
+        facts['视频原始说明'] = (source_meta.get('description') or '')[:6000]
+    subject = '单曲视频，可能是MV或单次现场' if single else '整场演唱会中的一首'
+    performance = ("intro_performance 按本条单曲的实际画面写：MV写叙事、场景与镜头；"
+                   "电视或其他现场写已知节目、舞台、演唱方式和实际造型。不要给MV编造现场观众、"
+                   "巡演场次、安可或前后曲目，不要混用同名歌曲另一个版本的画面；"
+                   if single else
+                   "intro_performance 写这场演唱会（巡演、场馆、城市、转播）、这首歌在本场的位置和前后衔接、"
+                   "歌单备注里的现场改编或嘉宾，以及这首歌的演出风格、舞台上特别的地方和主唱造型（按「现场画面观察」写）；")
+    user = (f"原视频信息（{subject}，以下是全部可用事实）：\n" + json.dumps(facts, ensure_ascii=False, indent=2)
             + f"\n\n字幕：{lang} + 中文（标签写作“中{''.join(x[0] for x in lang.split('、'))}字幕”）"
             + "\n\n补充说明：歌单备注里的英文请转述成中文，不要照抄。"
             + "\n\n介绍篇幅（覆盖上面的字数要求）：intro_song 和 intro_performance 各写约 550 字，intro_lyrics 写约 800 字，三部分合并含空行1800–2000字符，内容要充实："
             + "intro_song 写这首歌的创作 / 发行背景、原唱与合作、风格和主题、成绩与影响；"
-            + "intro_performance 写这场演唱会（巡演、场馆、城市、转播）、这首歌在本场的位置和前后衔接、"
-            + "歌单备注里的现场改编或嘉宾，以及这首歌的演出风格、舞台上特别的地方和主唱造型（按「现场画面观察」写）；"
+            + performance
             + "intro_lyrics 按要求详细讲歌词。只写材料里有的事实和广为人知的常识，不编数字和日期；"
-            + "这站是巡演的第几站、是不是最后一站，这首是不是安可，材料里没有就不要写（「本场第几首」只说第几首）。")
+            + ("视频发布日期不能作为歌曲发行或演出日期，来源说明未核实的推断不要写。" if single else
+               "这站是巡演的第几站、是不是最后一站，这首是不是安可，材料里没有就不要写（「本场第几首」只说第几首）。"))
     if existing and not (d / "post_draft.before_standard_meta.json").exists():
         write_json(d / "post_draft.before_standard_meta.json", existing)
     video, begin, finish = c.source, seg["start"], seg["end"]
@@ -196,14 +221,19 @@ def draft_meta(c, it, seg, a):
         video, begin, finish = clip, 0, seg["end"] - seg["start"]
     elif not video.is_file() and song.get("source_file"):
         video = Path(song["source_file"])
-    notes = make_meta.stage_notes(video, begin, finish, d / "stage_notes.json")
+    mv = single and re.search(r'official\s+(?:music\s+)?video|\bmv\b|官方\s*mv',
+        ' '.join(str(x or '') for x in [info.get('title'), info.get('title_en'), source_meta.get('title')]), re.I)
+    notes = make_meta.stage_notes(video, begin, finish, d / ('stage_notes_mv.json' if mv else 'stage_notes.json'),
+                                  kind='mv' if mv else 'performance')
     user += make_meta.media_material(notes, make_meta.lyrics_material(d / "lyrics.txt", d / "zh_cache.json"))
     gen = make_meta.generate_intro(user, label=f"元数据 {it['title']}")
     if not valid_tags(gen.get("tags")):
-        gen["tags"] = make_meta.generate_tags(user, gen.get("tags", []))
+        gen["tags"] = make_meta.generate_tags(gen.get("tags"), it.get("artist") or info.get("artist"), it.get("title"), info.get("title"))
     from workflow.bili_title import posting_artist
     artist_zh, artist_en = posting_artist(
         {"artist": gen.get("artist_en"), "artist_zh": gen.get("artist_zh")}, info)
+    from workflow.artist_credit import resolved_chinese_artist
+    artist_zh = resolved_chinese_artist(d, artist_en, it.get('artist') or info.get('artist'), artist_zh)
     write_json(dst, {
         "title": post_title(c, it, {"artist": artist_en, "artist_zh": artist_zh}),
         "song": {"title": gen.get("song_title") or it["title"], "artist": artist_en,

@@ -20,6 +20,117 @@ from workflow.live.line_match import tidy
 from workflow.live.paths import ROOT, Concert, read_json, write_json
 
 
+def trim_rows(rows, begin, end, start_key='start', end_key='end'):
+    """Clip intersecting intervals and rebase their clock, preserving payloads."""
+    result = []
+    for row in rows:
+        if row[end_key] <= begin or row[start_key] >= end:
+            continue
+        value = dict(row)
+        value[start_key] = max(0, row[start_key] - begin)
+        value[end_key] = min(end, row[end_key]) - begin
+        result.append(value)
+    return result
+
+
+def trim_song(c, item, start, end):
+    """Trim an already refined song without new ASR or translation model calls.
+
+    Bounds use the original video's clock. Originals, prior captions, audio and
+    manual decisions are backed up before changing the selected source policy.
+    """
+    import copy
+    import hashlib
+    import shutil
+    from workflow.sources import ensure_selection
+    from workflow.runtime import locked
+    d = c.song_dir(item)
+    old = ensure_selection(c, item)
+    span = [float(start), float(end)]
+    if span == old['slice']:
+        return False
+    if not old['slice'][0] <= start < end <= old['slice'][1]:
+        raise ValueError('只能在已有精校范围内直接裁剪；扩大范围需要重新精校')
+    out = d / 'subs'
+    path = out / 'translation/result.json'
+    result = read_json(path)
+    if not result or 'units' not in result:
+        raise ValueError('裁剪自适应需要已完成的精校结果')
+    begin_ms = round((start - old['slice'][0]) * 1000)
+    end_ms = round((end - old['slice'][0]) * 1000)
+    key = hashlib.sha256(json.dumps([old, span], sort_keys=True).encode()).hexdigest()[:16]
+    backup = d / 'reports' / ('before_trim_' + key)
+    if not backup.exists():
+        backup.mkdir(parents=True)
+        shutil.copytree(out, backup / 'subs')
+        for name in ['song.json', 'audio_source.json', 'audio.flac', 'vocals.wav', 'watermark.json', 'stage_notes.json', 'stage_notes_mv.json']:
+            if (d / name).is_file():
+                shutil.copy2(d / name, backup / name)
+        for name in ['vertical_source.json', 'segments.json', 'concert.json']:
+            if (c.dir / name).is_file():
+                shutil.copy2(c.dir / name, backup / name)
+    updated = copy.deepcopy(result)
+    units = trim_rows(result['units'], begin_ms, end_ms)
+    indices = {u['i']: i for i, u in enumerate(units)}
+    for i, unit in enumerate(units):
+        unit['i'] = i
+    updated['units'] = units
+    for field in ['notes', 'final_notes']:
+        updated[field] = {str(indices[int(k)]): v for k, v in (result.get(field) or {}).items()
+                          if int(k) in indices}
+    lines = trim_rows(read_json(out / 'lines.json', []), begin_ms, end_ms, 'start_ms', 'end_ms')
+    cropped = []
+    for name in ['audio.flac', 'vocals.wav']:
+        original = backup / name
+        if not original.is_file():
+            continue
+        pending = d / (Path(name).stem + '.trim-pending' + Path(name).suffix)
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss', str(begin_ms / 1000),
+                        '-t', str((end_ms - begin_ms) / 1000), '-i', str(original),
+                        '-map', '0:a:0', '-c:a', 'flac' if name.endswith('.flac') else 'pcm_s16le',
+                        str(pending)], check=True)
+        cropped.append((pending, d / name))
+    write_json(out / 'lines.json', lines)
+    write_json(path, updated)
+    crowd = read_json(out / 'crowd.json')
+    if crowd:
+        crowd['segments'] = trim_rows(crowd.get('segments', []), begin_ms / 1000, end_ms / 1000, 's', 'e')
+        write_json(out / 'crowd.json', crowd)
+    for pending, target in cropped:
+        pending.replace(target)
+    for pattern in ['*.srt', 'asr_words*.json']:
+        for stale in out.glob(pattern):
+            stale.unlink()
+    for name in ['beats.npy', 'pitch.npz', 'stereo.npz']:
+        (d / 'reports' / name).unlink(missing_ok=True)
+    (d / 'stage_notes.json').unlink(missing_ok=True)
+    (d / 'stage_notes_mv.json').unlink(missing_ok=True)
+    info = read_json(d / 'song.json', {})
+    info.update(slice=span, preview=span, source_file=old['source'])
+    write_json(d / 'song.json', info)
+    if len(cropped) == 2:
+        write_json(d / 'audio_source.json', {'source': old['source'], 'slice': span})
+    segs = c.load('segments')
+    for row in segs['items']:
+        if row['name'] == item['name']:
+            row.update(start=start, end=end, manual=True)
+    write_json(c.segments, segs)
+    if c.load('info', {}).get('input_kind') == 'single':
+        event = c.load('info'); event['source_slice'] = span; write_json(c.info, event)
+    with locked(c.dir / '.source-policy.lock', blocking=True):
+        policies = read_json(c.dir / 'vertical_source.json')
+        policies['songs'][item['name']]['slice'] = span
+        write_json(c.dir / 'vertical_source.json', policies)
+    from workflow.song.song_translation_workflow import build_outputs
+    build_outputs(d, out)
+    from workflow.preview import enable_browser
+    enable_browser(c, item)
+    from workflow.song.watermark import run_song
+    run_song(c.slug, item['name'])
+    print(f"{item['name']}: 原片{start:.3f}–{end:.3f}s，复用精校{len(units)}行，时长{end-start:.3f}s", flush=True)
+    return True
+
+
 def reslice_all(c, edges):
     """edges = [{name, start, end, why}]（整场时间）。所有歌改边界前的结果（reports/before_reslice 备份）放到整场时间上，
     每首取落在自己新范围里的字幕行和翻译（不管原来在哪首的结果里，中文、注释跟着走）；

@@ -23,7 +23,7 @@ from llm import chat_json, vision_json  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 TITLE_PREFIX = "[4K60帧/Hi-Res]"
-from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX as INTRO_MAX, INTRO_FLOORS, valid_tags
+from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX as INTRO_MAX, INTRO_FLOORS, normalize_tags
 
 SYSTEM_PROMPT = """你是 B 站音乐 UP 主「朝阳Adele」的投稿编辑。根据给出的原视频信息，输出 JSON：
 {
@@ -52,26 +52,20 @@ SYSTEM_PROMPT = """你是 B 站音乐 UP 主「朝阳Adele」的投稿编辑。�
   关键的意象、比喻、双关、俚语和文化背景，帮看不懂原文的观众读懂这首歌。以给出的「歌词」材料为准，
   用自己的话解释意象和叙事推进，避免逐句引用或大段翻译原词
 - 只使用提供材料里的事实和广为人知的常识；材料里没有、你也不确定的，宁可不写，不要编数字和日期
+- 没有明确材料支持时，不写榜单、获奖、评论界反馈、社交媒体热议或“迅速引发广泛关注”等宣传套话。
+  不写“具体日期不详”“目前数据尚未公开”“虽然缺乏成绩数据”等资料缺失提示来凑字数；改用可听的音乐表现、已确认的画面和中文歌词解读充实内容
 - 频道/节目的通用口号、规则（如 THE FIRST TAKE 的“一支麦克风”）不是这次演出的事实，不要当作演出细节写
 - 材料里只给了罗马字/英文的人名，保持原样，不要自己配汉字
 - 不确定某人在演出中是唱还是说唱，就统一说“演唱”；避免“国民级”“家喻户晓”这类无依据的夸张
 - 艺人英文名用官方英文/罗马字（如 Thelma Aoyama）
 - intro_song、intro_performance 不引用歌词
 - 不要介绍视频本身的制作（字幕收录了什么、字幕颜色/样式、4K/60帧/画质处理等），观众不需要；只写歌和演出
-- tags 恰好12个，不重复，每个最多20字符，中文为主，包含本曲歌手、歌曲、演出／节目及相关音乐与字幕标签；不编造、不用无关词凑数"""
+- tags 提供相关候选词，最多12个，不重复，每个最多20字符，中文为主，包含本曲歌手、歌曲、演出／节目及相关音乐与字幕标签；不编造、不用无关词凑数"""
 
 
-def generate_tags(material, existing=()):
-    """Complete tags without regenerating an already finished introduction."""
-    for attempt in range(2):
-        result = chat_json(SYSTEM_PROMPT,
-            str(material) + "\n只返回{\"tags\":[...]}。需要12个真实相关、不重复、每个不超过20字符的标签。"
-            + "已有标签可复用：" + json.dumps(list(existing), ensure_ascii=False),
-            temperature=.3, label="投稿标签")
-        tags = result.get("tags", [])
-        if valid_tags(tags):
-            return [tag.strip() for tag in tags]
-    raise ValueError("投稿标签未达到12个相关且有效的标签要求")
+def generate_tags(existing, *facts):
+    candidates = existing if isinstance(existing, list) else []
+    return normalize_tags([*candidates, *facts, "音乐分享官"])
 
 
 def subs_title_zh(d):
@@ -114,7 +108,7 @@ def lyrics_material(lyrics_txt, zh_cache=None, limit=6000):
     return (f"翻译时整理的歌曲解读：{brief}\n\n" if brief else "") + ("歌词（原文｜中文）：\n" + text if text else "")
 
 
-def stage_notes(video, t0, t1, cache_path, n=8):
+def stage_notes(video, t0, t1, cache_path, n=8, kind='performance'):
     """现场画面观察：在 [t0, t1] 里均匀截 n 帧给 Qwen，只描述看得到的造型、舞台、伴舞和风格。结果缓存到 cache_path。"""
     cache_path = Path(cache_path)
     if cache_path.exists():
@@ -126,15 +120,24 @@ def stage_notes(video, t0, t1, cache_path, n=8):
         b = io.BytesIO()
         make_cover.grab(video, t0 + (t1 - t0) * (i + 0.5) / n).resize((960, 540)).save(b, "JPEG", quality=85)
         imgs.append(b.getvalue())
-    notes = vision_json(
-        "你是演唱会画面观察员。只描述图里确实看得到的东西，不猜测、不编造。大屏影像、道具、雕塑里的动物不要判断具体物种"
-        "（低清截图里狼、熊、狗很容易认错），只写“动物形象”加颜色和大小；文字、标志看不清就不写。输出 JSON。",
-        f"这 {n} 张是同一首歌现场演出按时间顺序截的画面。用中文描述，输出 JSON："
-        '{"outfit": "主唱的造型（服装款式、颜色、材质、配饰、发型；中途换装就分别写）", '
-        '"stage": "舞台布景、大屏画面、灯光、特效（火焰/烟雾/彩带等）、道具", '
-        '"performers": "伴舞 / 乐手 / 嘉宾的人数、服装和动作，主唱有没有走下舞台、和观众互动", '
-        '"style": "整体视觉风格和氛围（几个词）"}',
-        imgs, label="现场画面")
+    subject = '官方MV' if kind == 'mv' else '现场演出'
+    context = ('这是MV的叙事画面。室内、车内或外景本身不是舞台大屏，演员不自动叫伴舞。'
+               '不要臆测镜头、字幕或装饰上数字的寓意，只描述可见事实。' if kind == 'mv' else '')
+    try:
+        notes = vision_json(
+            f"你是{subject}画面观察员。只描述图里确实看得到的东西，不猜测、不编造。" + context + "大屏影像、道具、雕塑里的动物不要判断具体物种"
+            "（低清截图里狼、熊、狗很容易认错），只写“动物形象”加颜色和大小；文字、标志看不清就不写。输出 JSON。",
+            f"这 {n} 张是同一首歌的{subject}按时间顺序截的画面。用中文描述，输出 JSON：" + context +
+            '{"outfit": "主唱的造型（服装款式、颜色、材质、配饰、发型；中途换装就分别写）", '
+            '"stage": "舞台布景、大屏画面、灯光、特效（火焰/烟雾/彩带等）、道具", '
+            '"performers": "伴舞 / 乐手 / 嘉宾的人数、服装和动作，主唱有没有走下舞台、和观众互动", '
+            '"style": "整体视觉风格和氛围（几个词）"}',
+            imgs, label="现场画面")
+    except RuntimeError as exc:
+        if "DataInspectionFailed" not in str(exc):
+            raise
+        print("现场画面材料不可用，简介仅使用已确认的歌曲、演出与歌词资料", flush=True)
+        return {}
     cache_path.write_text(json.dumps(notes, ensure_ascii=False, indent=1))
     return notes
 
@@ -162,8 +165,8 @@ def unique_intro(gen):
     for key in INTRO_FLOORS:
         kept = []
         for sentence in re.split(r'(?<=[。！？])', gen.get(key, '')):
-            normalized = re.sub(r'\s+', '', sentence).casefold()
-            if len(normalized) >= 12 and normalized in seen:
+            normalized = re.sub(r'\s+', '', sentence).casefold().strip('。！？')
+            if len(normalized) >= 12 and any(normalized in previous for previous in seen):
                 continue
             if normalized:
                 kept.append(sentence)
@@ -345,7 +348,7 @@ def main():
             "performance": gen.get("intro_performance"),
             "lyrics": gen.get("intro_lyrics"),
         },
-        "tags": gen.get("tags", []),
+        "tags": generate_tags(gen.get("tags"), gen.get("artist_en"), gen.get("song_title"), gen.get("event")),
         "subtitles": langs,
         "spec": {"resolution": "3840x2160", "fps": 60, "audio": "FLAC 48kHz/24bit (Hi-Res)"},
         "files": {

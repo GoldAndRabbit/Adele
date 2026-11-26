@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image,ImageOps
 from workflow.live.paths import read_json,write_json
 from workflow.live.cover_pool import frames,pool_dir
-from workflow.vertical_cover import original_source,cover_ffmpeg
+from workflow.vertical_cover import original_source,cover_ffmpeg,cover_frame_filter
 from workflow.llm import vision_json
 VERSION='centered-color-front-v1'
 PROMPT='''逐张检查演唱会原片候选封面，不能因画质高或灯光好忽略硬伤。主角应是歌手本人（不是背景大屏），正脸或能看到大半张脸、上半身清晰、位置适合居中。
@@ -50,7 +50,7 @@ def supplement(c,round_index,count=180):
  source=original_source(c,c.song_items()[0]);segs=[r for r in (c.load('segments') or {}).get('items',[]) if r.get('kind','song')=='song' and r.get('start') is not None and r.get('end',0)>r['start']]
  import json
  video=json.loads(subprocess.check_output([str(Path(cover_ffmpeg()).with_name('ffprobe')),'-v','error','-select_streams','v:0','-show_entries','stream=field_order','-of','json',str(source)]))['streams'][0]
- image_filter=('bwdif=mode=send_frame:parity=auto:deint=all,' if video.get('field_order') in ('tt','bb','tb','bt') else '')+'scale=1440:-2'
+ image_filter=('bwdif=mode=send_frame:parity=auto:deint=all,' if video.get('field_order') in ('tt','bb','tb','bt') else '')+cover_frame_filter(source,'scale=1440:-2')
  if not segs:raise ValueError('缺少可用演唱范围，不能盲目截取问答或片尾')
  length=sum(r['end']-r['start'] for r in segs);points=[]
  for j in range(count):

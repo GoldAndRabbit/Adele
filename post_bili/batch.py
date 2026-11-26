@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import json
+import os
 import subprocess
 import sys
 import time
@@ -35,18 +36,31 @@ def season(*args):
                 return json.dumps(rows, ensure_ascii=False)
         raise ValueError("合集列表分页未完成")
     command = [ROOT / "bin/biliup", "-u", ROOT / "post_bili/cookies.json", "season"]
-    return subprocess.check_output([*command, *map(str, args)], text=True, cwd=ROOT)
+    # biliup 的 INFO 日志默认写到标准输出，会混进 --json 结果，只留错误级别。
+    # 连接被断开时短暂等待再试；写操作之后调用方都会回读小节核对，不会静默留下错误。
+    for attempt in range(4):
+        try:
+            return subprocess.check_output([*command, *map(str, args)], text=True, cwd=ROOT,
+                                           env={**os.environ, "RUST_LOG": "error"})
+        except subprocess.CalledProcessError:
+            if attempt == 3:
+                raise
+            time.sleep(5)
 
 
 def season_edit(action, payload, retries=3):
     import requests
     from post_bili.upload import bili_cookies
     cookies = bili_cookies()
+    # Section visibility has its own form endpoint; season/edit ignores this flag.
+    # https://docs.rs/bpi-rs/latest/src/bpi_rs/creativecenter/season/edit.rs.html
+    body = ({"data": {**payload, "csrf": cookies["bili_jct"]}}
+            if action == "section/switch" else {"json": payload})
     response = requests.post("https://member.bilibili.com/x2/creative/web/season/" + action,
                              cookies=cookies, params={"csrf": cookies["bili_jct"]},
                              headers={"User-Agent": "adele-workflow/1.0",
                                       "Referer": "https://member.bilibili.com/platform/upload-manager/ep"},
-                             json=payload, timeout=40)
+                             **body, timeout=40)
     response.raise_for_status()
     result = response.json()
     if result.get("code") in (256000, 20111) and retries:
@@ -87,9 +101,7 @@ def run(args, songs):
     args.season = args.season or concert_season(Concert(args.concert), songs[0])
     data = json.loads(season("sections", args.season, "--json"))
     if data["season"]["no_section"]:
-        season_edit("edit", {"season": {**data["season"], "no_section": 0},
-                             "sorts": [{"id": s["section"]["id"], "sort": i}
-                                       for i, s in enumerate(data["sections"], 1)]})
+        season_edit("section/switch", {"season_id": args.season, "no_section": 0})
         if json.loads(season("sections", args.season, "--json"))["season"]["no_section"]:
             sys.exit("B 站尚未启用合集分组")
     section, _ = episodes(args)

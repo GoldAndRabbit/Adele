@@ -58,8 +58,8 @@ def enable_browser(c, it):
                 write_json(c.dir / 'browser_previews.json', config)
     else:
         prepare_browser(c,it)
-    from workflow.portrait_browser import preview_data
-    preview_data(c,it,d)
+    # Preparing a clean subtitle preview does not require posting/cover header
+    # copy. Portrait consumers validate their header when requesting that layout.
 
 def metadata(c,it):
     from workflow.delivery_bundle import write_bundle

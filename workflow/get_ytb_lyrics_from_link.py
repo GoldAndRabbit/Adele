@@ -31,6 +31,7 @@ def validate_url(url, genius=False):
 
 
 def clean_title(title):
+    title = re.sub(r"【\s*MV\s*(?:full|short)?\s*】", "", title, flags=re.I)
     # 只清理视频格式标签，保留 remix / acoustic 等歌曲版本信息。
     noise = r"official|music video|lyric(?:s)?(?: video)?|visuali[sz]er|audio|video|4k|8k|hd|hq|1080p|720p|mv|字幕|live|explicit|clean version"
     title = re.sub(r"[\[(]([^\])]+)[\])]", lambda m: "" if re.search(
@@ -44,6 +45,10 @@ def identify_song(info):
     if info.get("track"):
         return clean_title(info["track"]), artist or ""
     title = clean_title(info.get("title") or "")
+    if artist:
+        suffix = re.match(r"^(.*?)\s*[/／]\s*(.*?)\s*\[(?:公式|official)\]\s*$", title, re.I)
+        if suffix and normalized(suffix[2]) == normalized(artist):
+            return clean_title(suffix[1]).strip('「」『』'), artist
     # 节目上传常用 Artist "Song" 日期 | 节目名，不把日期里的 / 当作分隔符。
     quoted = re.match(r'^(.+?)\s+["“](.+?)["”](?:\s|$)', title)
     if quoted:
@@ -52,6 +57,9 @@ def identify_song(info):
     title = re.sub(r"\s+\d{1,2}/\d{1,2}/\d{2,4}\s*$", "", title)
     parts = re.split(r"\s+[-–—/]\s+", title, maxsplit=1)
     if len(parts) == 2:
+        credited = re.sub(r"\s*\[(?:公式|official)\]\s*$", "", parts[1], flags=re.I).strip()
+        if artist and normalized(credited) == normalized(artist):
+            return clean_title(parts[0]), artist
         return clean_title(parts[1]), artist or parts[0].strip()
     # 普通上传者不一定是歌手；只使用明确的艺人频道命名。
     channel = info.get("channel") or info.get("uploader") or ""
@@ -97,14 +105,30 @@ def similarity(a, b):
 def search_song(session, title, artist, token=None):
     endpoint = "https://api.genius.com/search" if token else "https://genius.com/api/search/song"
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    response = session.get(endpoint, params={"q": f"{artist} {title}".strip()},
-                           headers=headers, timeout=TIMEOUT)
-    response.raise_for_status()
-    data = response.json()["response"]
-    hits = data.get("hits", [])
-    for section in data.get("sections", []):
-        if section.get("type") == "song":
-            hits.extend(section.get("hits", []))
+    # YouTube appends feature credits to the title; Genius keeps them in artist
+    # fields. Search the names, compare the actual song title, and require those
+    # guests in the returned credits so a remix never becomes the solo version.
+    feature = re.split(r"\s+(?:ft|feat|featuring)\.?\s+", title, maxsplit=1, flags=re.I)
+    match_title = feature[0]
+    guests = [part.strip() for part in re.split(r"\s+(?:ft|feat|featuring)\.?\s+|\s*&\s*|,\s*", feature[1], flags=re.I)
+              if part.strip()] if len(feature) == 2 else []
+    query = ' '.join([artist, match_title, *dict.fromkeys(guests)]).strip()
+    queries = list(dict.fromkeys([query, f'{artist} {match_title}'.strip()]))
+    hits, seen = [], set()
+    for query in queries:
+        response = session.get(endpoint, params={"q": query}, headers=headers, timeout=TIMEOUT)
+        response.raise_for_status()
+        data = response.json()["response"]
+        found = list(data.get("hits", []))
+        for section in data.get("sections", []):
+            if section.get("type") == "song":
+                found.extend(section.get("hits", []))
+        for hit in found:
+            song = hit.get('result', {})
+            identity = song.get('id') or song.get('url')
+            if identity not in seen:
+                hits.append(hit)
+                seen.add(identity)
     ranked = []
     for hit in hits:
         song = hit.get("result", {})
@@ -114,8 +138,18 @@ def search_song(session, title, artist, token=None):
         if re.search(r"translation|romanization|翻译|ローマ字", name, re.I):
             continue
         singer = song.get("primary_artist", {}).get("name", "")
-        title_score = similarity(title, name)
-        artist_score = similarity(artist, singer) if artist else 1.0
+        credited_artists = [singer, song.get('artist_names') or '',
+                            *(row.get('name', '') for row in (song.get('featured_artists') or []))]
+        credits = normalized(' '.join(credited_artists))
+        if any(normalized(guest) not in credits for guest in guests):
+            continue
+        title_score = similarity(match_title, name)
+        # A cover/remix may list the original singer as a featured artist.
+        # Genuine joint/featured credits are eligible, but the primary artist
+        # remains stronger evidence when otherwise identical titles compete.
+        artist_score = (max(similarity(artist, singer),
+                            .8 * max(similarity(artist, credit) for credit in credited_artists))
+                        if artist else 1.0)
         if title_score >= 0.72 and artist_score >= 0.55 and song.get("url"):
             ranked.append((0.75 * title_score + 0.25 * artist_score, song))
     ranked.sort(key=lambda item: item[0], reverse=True)

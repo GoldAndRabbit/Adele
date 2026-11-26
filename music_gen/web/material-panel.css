@@ -1,0 +1,15 @@
+#materialPanel[hidden] { display:none; }
+#mpStatus { color:#606c54; font-size:13px; }
+#mpCards article {
+  padding:12px;
+  margin-bottom:10px;
+  background:#fffefa;
+  border:1px solid #dfe3d6;
+  border-radius:6px;
+}
+#mpCards h3 { margin:0 0 6px; font-size:15px; line-height:1.5; }
+#mpCards p { margin:0 0 10px; font-size:13px; line-height:1.75; }
+#mpCards details { border-top:1px solid #e3e6da; padding-top:7px; }
+#mpCards summary { color:#465d42; font-size:12px; cursor:pointer; }
+#mpCards details p { margin:8px 0; }
+#mpCards details a { color:#465d42; font-size:12px; }

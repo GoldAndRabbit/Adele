@@ -15,6 +15,7 @@ models/melband_roformer/
 models/realesrgan/
 bin/realesrgan-ncnn-vulkan
 models/yunet/
+models/ast-audioset/
 
 # B 站投稿：登录凭证（等于账号密码）、post_bili/install.sh 下载的 biliup
 post_bili/cookies.json
@@ -26,6 +27,7 @@ bin/biliup
 /external_storage
 /external_storage.json
 /server/review_server.log
+/music_gen/server.log
 
 # 本地队列、耗时记录、媒体与调试产物
 /work
@@ -37,3 +39,4 @@ bin/biliup
 # Generated reports and process locks
 /outputs
 post_bili/*.lock
+/post_bili/node_modules/

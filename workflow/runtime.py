@@ -3,6 +3,8 @@
 One consumer per Mac takes the next eligible song from a shared queue. A pause
 stops claims, never interrupts an executing song. Host locks are shared by cover,
 subtitle and delivery jobs, including coordinators in different processes.
+The CPU-only cover relayout mode uses a separate cache namespace; it cannot
+run ASR, FIBO inference or video encoding in that lightweight slot.
 """
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -92,15 +94,24 @@ class HostPool:
         self.paused = paused
         self.cache = Path(cache) if cache is not None else CACHE
 
-    def run(self, jobs, execute, *, eligible=lambda job, host: True, on_error=None):
+    def slot(self, host):
+        key = hashlib.sha256(host.encode()).hexdigest()[:24]
+        return locked(self.cache / "host-slots" / (key + ".lock"))
+
+    def run(self, jobs, execute, *, eligible=lambda job, host: True, on_error=None,
+            refresh=None, identity=None, retries=0):
+        if refresh is not None and identity is None:
+            raise ValueError("动态队列需要明确的任务身份")
         pending = list(jobs)
         results = []
         mutex = threading.Lock()
+        key_for = identity or id
+        seen = {key_for(job) for job in pending}
+        attempts = {}
 
         def consume(host):
-            key = hashlib.sha256(host.encode()).hexdigest()[:24]
             try:
-                slot = locked(self.cache / "host-slots" / (key + ".lock"))
+                slot = self.slot(host)
                 slot.__enter__()
             except BlockingIOError:
                 return
@@ -109,6 +120,12 @@ class HostPool:
                     with mutex:
                         if self.paused():
                             return
+                        if refresh:
+                            for addition in refresh():
+                                key = key_for(addition)
+                                if key not in seen:
+                                    pending.append(addition)
+                                    seen.add(key)
                         index = next((i for i, job in enumerate(pending)
                                       if eligible(job, host)), None)
                         if index is None:
@@ -124,10 +141,19 @@ class HostPool:
                             on_error(job, host, error)
                     row["elapsed_seconds"] = round(time.monotonic() - started, 3)
                     with mutex:
+                        key = key_for(job)
+                        attempts[key] = attempts.get(key, 0) + 1
+                        row["attempt"] = attempts[key]
                         results.append(row)
+                        # Retry failed work once at the tail when requested;
+                        # completed songs are never replayed and other work wins.
+                        if row["status"] == "failed" and attempts[key] <= retries and not self.paused():
+                            pending.append(job)
             finally:
                 slot.__exit__(None, None, None)
 
         with ThreadPoolExecutor(max_workers=len(self.hosts)) as pool:
             list(pool.map(consume, self.hosts))
+        if retries:
+            results = list({key_for(row["job"]): row for row in results}.values())
         return results, pending

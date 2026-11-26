@@ -10,13 +10,8 @@ import numpy as np
 from workflow.live.paths import ROOT
 
 
-def video_recipe(video, input_color_matrix=None):
-    """Shared normalization for cached and direct-stream delivery paths."""
-    rate = Fraction(video["r_frame_rate"])
+def hdr_to_sdr_filters(video, input_color_matrix=None):
     filters = []
-    if video.get("field_order") not in (None, "progressive", "unknown"):
-        filters.append("bwdif=mode=send_field:parity=auto:deint=all")
-        rate *= 2
     if video.get("color_transfer") in ("arib-std-b67", "smpte2084"):
         linear = "zscale=t=linear:npl=100"
         # Match the confirmed browser preview's handling of HLG broadcasts
@@ -28,6 +23,17 @@ def video_recipe(video, input_color_matrix=None):
             linear = "zscale=matrixin=bt2020nc:t=linear:npl=100"
         filters.extend([linear, "format=gbrpf32le", "zscale=p=bt709",
                         "tonemap=mobius", "zscale=t=bt709:m=bt709:r=limited"])
+    return filters
+
+
+def video_recipe(video, input_color_matrix=None):
+    """Shared normalization for cached and direct-stream delivery paths."""
+    rate = Fraction(video["r_frame_rate"])
+    filters = []
+    if video.get("field_order") not in (None, "progressive", "unknown"):
+        filters.append("bwdif=mode=send_field:parity=auto:deint=all")
+        rate *= 2
+    filters.extend(hdr_to_sdr_filters(video, input_color_matrix))
     width, height = video["width"], video["height"]
     # Normalise non-widescreen footage without stretching the source into the layout.
     if width * 9 != height * 16 or video.get("sample_aspect_ratio") not in (None, "N/A", "1:1"):

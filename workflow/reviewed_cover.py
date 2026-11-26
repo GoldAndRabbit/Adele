@@ -40,6 +40,8 @@ def digest(path):
 
 def compose_crop(image, size, framing):
     """Frame the reviewed lead in portrait and retain the marked span in landscape."""
+    if framing.get('photo_above_caption'):
+        raise ValueError('封面禁止使用纯色文字底板，请调整取景或重选原片帧')
     w, h = image.size
     width, height = size
     ratio = width / height
@@ -54,24 +56,24 @@ def compose_crop(image, size, framing):
         raise ValueError('Invalid subject coordinates')
     divisor = gcd(width, height)
     ratio_key = f'{width // divisor}x{height // divisor}'
+    if ratio_key in framing.get('crop_boxes_by_ratio', {}):
+        box = framing['crop_boxes_by_ratio'][ratio_key]
+        if (len(box) != 4 or not 0 <= box[0] < box[2] <= 1
+                or not 0 <= box[1] < box[3] <= 1):
+            raise ValueError('Invalid preserved crop window')
+        return image.crop(tuple(round(value*(w if index%2 == 0 else h))
+                                for index,value in enumerate(box))).resize(size, Image.Resampling.LANCZOS)
     zoom = framing.get('zoom_by_ratio', {}).get(ratio_key, framing.get('zoom', 1))
     if zoom < 1:
         raise ValueError('Zoom must be at least one')
     crop_w = min(w, max(min(w, h * ratio) / zoom, (right-left) * w))
     crop_h = crop_w / ratio
     x0 = min(max(0, (x*w - crop_w/2), right*w-crop_w), left*w, w-crop_w)
-    if crop_h <= h:
-        anchor_y = framing.get('anchor_y_by_ratio', {}).get(ratio_key, .34)
-        y0 = min(max(y*h - anchor_y*crop_h, 0), h-crop_h)
-        return image.crop((round(x0), round(y0), round(x0+crop_w), round(y0+crop_h))).resize(size, Image.Resampling.LANCZOS)
-    cut = image.crop((round(x0), 0, round(x0+crop_w), h))
-    photo = cut.resize((width, round(h*width/crop_w)), Image.Resampling.LANCZOS)
-    colors = np.asarray(cut.resize((32, 24)))
-    color = tuple(int(v) for v in np.median(colors[:3].reshape(-1, 3), axis=0))
-    canvas = Image.new('RGB', size, color)
-    offset = round(min(height-photo.height, max(0, height*.36 - y*photo.height)))
-    canvas.paste(photo, (0, offset))
-    return canvas
+    if (right-left) * w > min(w, h * ratio):
+        raise ValueError('当前画幅无法满版容纳标注人物，请调整保护范围或重选原片帧')
+    anchor_y = framing.get('anchor_y_by_ratio', {}).get(ratio_key, .34)
+    y0 = min(max(y*h - anchor_y*crop_h, 0), max(0, h-crop_h))
+    return image.crop((round(x0), round(y0), round(x0+crop_w), min(h, round(y0+crop_h)))).resize(size, Image.Resampling.LANCZOS)
 
 
 def faithful(input_path, output, palette=None):
@@ -103,15 +105,26 @@ def faithful(input_path, output, palette=None):
         raise OSError(f'Cannot save artwork: {output}')
 
 
+def cover_source_policy(concert, item):
+    policy = read_json(concert.dir/'vertical_source.json', {}).get('songs', {}).get(item['name']) or {}
+    spec = read_json(concert.dir/'fibo-cover-plan.json', {}).get(item['name'], {})
+    # A reviewed concert chapter may contain usable shots outside the lyric preview.
+    interval = spec.get('verified_cover_range')
+    if interval:
+        if (not spec.get('reference_lock') or not spec.get('range_evidence')
+                or spec.get('source') != concert.load('info')['source_file']
+                or not 0 <= interval[0] <= spec['source_time'] < interval[1] <= concert.load('info')['duration']):
+            raise ValueError('封面原片区间缺少有效复核记录')
+        return {'source': spec['source'], 'slice': interval}
+    return policy or {'source': spec.get('source'), 'slice': spec.get('source_range')}
+
+
 def shortlist(request, directory):
     """Compare three or more original frames in the final branded layouts."""
     job = read_json(request)
     concert = Concert(job['slug'])
     item = concert.item(job['name'])
-    policy = read_json(concert.dir / 'vertical_source.json', {}).get('songs', {}).get(item['name'])
-    if not policy:
-        spec = read_json(concert.dir / 'fibo-cover-plan.json')[item['name']]
-        policy = {'source': spec['source'], 'slice': spec['source_range']}
+    policy = cover_source_policy(concert, item)
     start, end = policy['slice']
     candidates = job['candidates']
     if len({c['source_time'] for c in candidates}) < 3:
@@ -127,9 +140,10 @@ def shortlist(request, directory):
         if candidate.get('frame'):
             path = Path(candidate['frame'])
         else:
+            from workflow.vertical_cover import cover_frame_filter
             path = directory / f'frame-{index}.jpg'
             subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(at),
-                            '-i', policy['source'], '-frames:v', '1', '-q:v', '2',
+                            '-i', policy['source'], '-frames:v', '1', '-vf', cover_frame_filter(policy['source'], 'null'), '-q:v', '2',
                             '-y', str(path)], check=True)
         frame = Image.open(path).convert('RGB')
         preview = [frame]
@@ -155,7 +169,7 @@ def oil_request(job, run):
     original = read_json(run/'preprocess.json', {})
     return dict(job, art=str(run/'master.png'), input=str(run/'reference.png'),
                 metadata=dict(model=metadata['model'], runtime='MFLUX '+metadata['mflux_version'],
-                precision=metadata['precision'].split('.')[-1], label='FIBO 2.0 Edit Turbo · 油画',
+                precision=metadata['precision'].split('.')[-1], label=job.get('label') or 'FIBO 2.0 Edit Turbo · 油画',
                 prompt=metadata['prompt'], prompt_template=original.get('prompt_template'),
                 steps=metadata.get('steps'), seed=metadata.get('seed'),
                 executor=metadata.get('executor'), quantization_bits=metadata.get('quantization_bits'),
@@ -174,16 +188,16 @@ def stage(request, directory):
         raise ValueError('完整 AI 封面必须使用模型直接输出的母图')
     c = Concert(job['slug'])
     item = c.item(job['name'])
-    marker = read_json(c.dir / 'vertical_source.json', {}).get('songs', {}).get(item['name'])
-    if not marker:
-        marker = read_json(c.dir / 'fibo-cover-plan.json', {}).get(item['name'], {})
-    interval = marker.get('slice') or marker.get('source_range')
+    if job.get('copy') is None:
+        from workflow.ai_cover import confirmed_cover_copy
+        job['copy'] = confirmed_cover_copy(c, item)
+    interval = cover_source_policy(c, item)['slice']
     if not interval or not interval[0] <= job['source_time'] < interval[1]:
         raise ValueError('Reference is outside the song')
     directory.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     started = datetime.now().astimezone().isoformat()
-    raw = Path(job['raw'])
+    raw = None if job.get('credit_only') else Path(job['raw'])
     source = Path(job['input'])
     mother = directory / 'art.png'
     meta = job.get('metadata', {}).copy()
@@ -202,36 +216,53 @@ def stage(request, directory):
             meta['label'] = 'FIBO 笔触 · 原帧保真'
             meta['postprocess'] = '仅在原片与母图重合的人物区域提取细笔触，五官轮廓与舞台来自原片'
     elif job.get('art'):
-        Image.open(job['art']).convert('RGB').save(mother)
+        if job.get('reuse_master_bytes'):
+            with Image.open(job['art']) as original:
+                if original.format != 'PNG':
+                    raise ValueError('Byte-preserving relayout requires a PNG master')
+            shutil.copyfile(job['art'], mother)
+        else:
+            Image.open(job['art']).convert('RGB').save(mother)
     else:
         faithful(source, mother)
         meta.update(model='OpenCV bilateral + unsharp', runtime='OpenCV ' + cv2.__version__,
                     label='原帧保真调色', elapsed_seconds=round(time.monotonic()-start, 3),
                     started_at=started, finished_at=datetime.now().astimezone().isoformat(),
                     peak_process_gb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1e9, 3))
-    meta['artwork_method'] = ('full_ai' if job.get('art') and not job.get('palette') else
+    meta['artwork_method'] = (meta['artwork_method'] if job.get('reuse_master_bytes') and meta.get('artwork_method') else
+                              'full_ai' if job.get('art') and not job.get('palette') else
                               'source_with_ai' if job.get('palette') else 'source_only')
     stored = 'master-' + digest(mother)[:12] + '.png'
     reference = 'references/review-' + digest(source)[:16] + source.suffix
     meta.update(file=stored, provider='local', reference=reference, source_time=job['source_time'],
-                review_workflow=VERSION, source_frame_hash=digest(raw))
+                review_workflow=VERSION)
+    if raw is not None:
+        meta['source_frame_hash'] = digest(raw)
+    if job.get('copy') is not None:
+        meta['cover_copy'] = job['copy']
     rows = []
     images = []
     art = Image.open(mother).convert('RGB')
     for (platform, ratio), size in SIZES.items():
         crop = compose_crop(art, size, job['framing'])
+        position = {}
         image = branded_cover(c, item, crop, size=size, brand_scale=job['framing'].get('brand_scale', .70),
-                              credit_bottom=job['framing'].get('credit_bottom_by_ratio', {}).get(ratio))
+                              credit_bottom=job['framing'].get('credit_bottom_by_ratio', {}).get(ratio),
+                              credit_offset=job['framing'].get('credit_offset_by_ratio', {}).get(ratio),
+                              protected_boxes=job['framing'].get('credit_protected_boxes_by_ratio', {}).get(ratio, ()),
+                              layout_review=position, replacement_copy=job.get('copy'),
+                              single_line_title=job['framing'].get('single_line_title', False))
         path = directory / (platform + '-' + ratio + '.jpg')
         image.save(path, quality=96, subsampling=0)
         filename = path.stem + '-' + digest(path)[:12] + '.jpg'
         rows.append(dict(platform=platform, ratio=ratio, file=filename, dimensions=list(size),
-                         brand_layout=BRAND_LAYOUT, credit_layout=credit_layout_version(ratio), master=stored, label=meta['label'] + ' · ' + ratio.replace('x', ':')))
+                         brand_layout=BRAND_LAYOUT, credit_layout=credit_layout_version(ratio),
+                         credit_position=position, master=stored, label=meta['label'] + ' · ' + ratio.replace('x', ':')))
         images.append(image)
-    sheet = Image.new('RGB', (245*7, 205), '#191c24')
+    sheet = Image.new('RGB', (245*(2+int(bool(raw))+len(images)), 205), '#191c24')
     draw = ImageDraw.Draw(sheet)
-    for i, (image, label) in enumerate(zip([Image.open(raw), Image.open(source), art] + images,
-                     ['source', 'working input', 'art', 'Bili 16:9', 'Bili 4:3', 'Douyin 3:4', 'Douyin 4:3'])):
+    for i, (image, label) in enumerate(zip(([Image.open(raw)] if raw else []) + [Image.open(source), art] + images,
+                     (['source'] if raw else []) + ['working input', 'art', 'Bili 16:9', 'Bili 4:3'])):
         small = ImageOps.contain(image, (239, 178))
         sheet.paste(small, (245*i+(245-small.width)//2, 0))
         draw.text((245*i+6, 182), label)
@@ -246,11 +277,12 @@ def stage(request, directory):
         meta['secondary_source_time'] = second_time
         meta['secondary_reference'] = 'references/source-' + digest(other)[:16] + other.suffix
     auxiliary = [Path(meta['identity_reference'])] if meta.get('identity_reference') else []
-    files = {str(p.resolve()):digest(p) for p in [raw, source, mother, directory/'review.jpg', *extra_sources, *auxiliary] +
+    files = {str(p.resolve()):digest(p) for p in ([raw] if raw else []) + [source, mother, directory/'review.jpg', *extra_sources, *auxiliary] +
              [directory/(r['platform']+'-'+r['ratio']+'.jpg') for r in rows]}
     live = read_json(c.song_dir(item)/'covers/ai/masters.json', [])
     write_json(directory/'stage.json', dict(slug=c.slug, name=item['name'],
-              expected_active=live[0]['file'] if live else None, raw=str(raw.resolve()),
+              expected_active=live[0]['file'] if live else None, raw=str(raw.resolve()) if raw else None,
+              expected_active_review_hash=job.get('expected_active_review_hash', live[0].get('review_hash') if live else None),
               input=str(source.resolve()), source_time=job['source_time'], framing=job['framing'],
               secondary_raw=str(extra_sources[0].resolve()) if extra_sources else None,
               files=files, master=meta, variants=rows))
@@ -262,28 +294,40 @@ def publish(directory, review_hash):
     if digest(manifest) != review_hash:
         raise ValueError('The staged revision changed after visual review')
     s = read_json(manifest)
+    if s.get('framing', {}).get('photo_above_caption'):
+        raise ValueError('封面禁止使用纯色文字底板，请重新试排')
     for filename, expected in s['files'].items():
         if digest(Path(filename)) != expected:
             raise ValueError(f'Reviewed file changed: {filename}')
     c = Concert(s['slug'])
+    from workflow.templates import COVER_COPY_VERSION, relayout_cover_text
+    credit = s['master'].get('cover_copy') or {}
+    if credit.get('version') != COVER_COPY_VERSION:
+        raise ValueError('待发布封面缺少当前署名模板，请重新试排')
+    relayout_cover_text(credit)
     ai = c.song_dir(c.item(s['name']))/'covers/ai'
     ai.mkdir(parents=True, exist_ok=True)
     (ai/'references').mkdir(exist_ok=True)
     m = dict(s['master'])
-    raw = Path(s['raw'])
-    m['original_reference'] = 'references/source-' + digest(raw)[:16] + raw.suffix
+    raw = Path(s['raw']) if s.get('raw') else None
+    if raw:
+        m['original_reference'] = 'references/source-' + digest(raw)[:16] + raw.suffix
     with (ai/'.fibo.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = read_json(ai/'masters.json', [])
         active = previous[0] if previous else {}
+        if ('expected_active_review_hash' in s and active.get('review_hash') != s['expected_active_review_hash']
+                and active.get('review_hash') != review_hash):
+            raise ValueError('Active cover review changed since relayout staging')
         if ('expected_active' in s and active.get('file') != s['expected_active']
                 and active.get('review_hash') != review_hash):
             raise ValueError('Active cover changed since staging. Review the current revision first.')
         variants = read_json(ai/'variants.json', [])
         if not (directory/'previous.json').exists():
             write_json(directory/'previous.json', dict(masters=previous, variants=variants))
-        assets = [(directory/'art.png', ai/m['file']), (Path(s['input']), ai/m['reference']),
-                  (raw, ai/m['original_reference'])]
+        assets = [(directory/'art.png', ai/m['file']), (Path(s['input']), ai/m['reference'])]
+        if raw:
+            assets.append((raw, ai/m['original_reference']))
         if s.get('secondary_raw'):
             assets.append((Path(s['secondary_raw']), ai/m['secondary_reference']))
         for v in s['variants']:
@@ -318,7 +362,7 @@ def verify_release(directory, route, url):
     if not data['generated'] or data['generated'][0]['file'] != master:
         raise ValueError('UI is showing an older revision')
     served = {v['file']:v for v in data['variants'] if v['master'] == master}
-    if set(served) != {v['file'] for v in s['variants']} or len(served) != 4:
+    if set(served) != {v['file'] for v in s['variants']} or not set(SIZES) <= {(v["platform"],v["ratio"]) for v in s["variants"]}:
         raise ValueError('UI variants differ from the reviewed set')
     for v in s['variants']:
         with urlopen(url + served[v['file']]['url'], timeout=60) as image_response:
@@ -327,7 +371,8 @@ def verify_release(directory, route, url):
         if hashlib.sha256(contents).hexdigest() != expected_bytes:
             raise ValueError(f"UI bytes differ from the reviewed image: {v['file']}")
         with Image.open(io.BytesIO(contents)) as image:
-            if image.size != SIZES[v['platform'], v['ratio']]:
+            from workflow.templates import COVER_SIZES
+            if image.size != COVER_SIZES[v['platform'], v['ratio']]:
                 raise ValueError(f"Unexpected image dimensions: {image.size}")
             image.verify()
     expected = next(v['file'] for v in s['variants'] if (v['platform'],v['ratio']) == ('bili-ai','16x9'))

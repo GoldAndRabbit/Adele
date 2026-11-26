@@ -8,6 +8,8 @@ from workflow.vertical_workflow import subtitle
 from workflow.portrait_header import draw_portrait_header,STYLE,PINGFANG
 from workflow.portrait_browser import preview_data
 from workflow.encoding import DEFAULT_ENCODER, ENCODERS
+from workflow.translate_ass import no_period
+from workflow.subtitle_presentation import style_ass, trim_caption_punctuation
 R=Path(__file__).resolve().parents[1]
 def configure(concert, item, output):
  global W,C,D,START,DURATION,ITEM,MASTER_DIR
@@ -24,7 +26,10 @@ def timing(stage,seconds,**kw):
   v=json.loads(p.read_text()) if p.exists() else [];v.append({'stage':stage,'seconds':seconds,**kw});save(p,v)
 def assets():
  t=time.monotonic();out=pysubs2.SSAFile();src=pysubs2.load(str(subtitle(D)))
+ style_ass(src, trim_trailing=trim_caption_punctuation(D))
  data=preview_data(C,ITEM,D);labels=data['header_text']
+ speech_bgr=bytes.fromhex(data['style']['speech_color'][1:])[::-1].hex().upper()
+ speech_override=r'{\c&H'+speech_bgr+'&}'
  image=Image.new('RGBA',(1080,1920));draw_portrait_header(image,labels['song'],labels['en'],'',labels['event'],True,song_zh=labels['song_zh']);image.save(W/'header.png')
  for kind,width,height,fade in [('portrait',1080,608,56),('landscape',3840,2054,44)]:
   mask=Image.new('L',(width,height),255);draw=ImageDraw.Draw(mask)
@@ -43,12 +48,15 @@ def assets():
    if e.is_comment or e.end<=START*1000:continue
    rows=e.plaintext.splitlines()
    if not rows or rows[0].startswith('《'):continue
+   speech_color=speech_override if e.style=='Speech' else ''
+   if e.style=='Speech':
+    rows=[no_period(rows[0]),no_period(' '.join(rows[1:]).strip(' ♪♫♬🎵🎶'))]
    if e.style=='Note':texts=[('Note',' '.join(rows))]
    else:texts=[('EN',rows[0]),('ZH',' '.join(rows[1:]).strip(' ♪♫♬🎵🎶'))]
    if kind=='portrait' and e.style!='Note':
     en=rows[0];zh=' '.join(rows[1:]).strip(' ♪♫♬🎵🎶')
     text=(r'{\q0\fn'+STYLE['chinese_font']+r'\fs72}'+zh+r'\N' if zh else '')+r'{\fn'+STYLE['english_font']+r'\fs36}'+en
-    out.events.append(pysubs2.SSAEvent(start=max(0,e.start-round(START*1000)),end=e.end-round(START*1000),style='ZH',text=text))
+    out.events.append(pysubs2.SSAEvent(start=max(0,e.start-round(START*1000)),end=e.end-round(START*1000),style='ZH',text=speech_color+text))
     continue
    for key,text in texts:
     if not text:continue
@@ -60,7 +68,7 @@ def assets():
     # Match preview's larger Chinese followed by smaller English, allowing long Chinese to wrap.
     if kind=='portrait' and key=='ZH':
      text=r'{\q0}'+text
-    out.events.append(pysubs2.SSAEvent(start=max(0,e.start-round(START*1000)),end=e.end-round(START*1000),style=key,text=size_override+text))
+    out.events.append(pysubs2.SSAEvent(start=max(0,e.start-round(START*1000)),end=e.end-round(START*1000),style=key,text=speech_color+size_override+text))
   out.save(str(W/f'{kind}.ass'))
  timing('prepare_titles_subtitles_masks',time.monotonic()-t)
 def graph(kind):

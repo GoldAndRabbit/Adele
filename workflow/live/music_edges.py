@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-按音乐切单曲（方案见 docs/design/song_segmentation.md）：一首歌 = 一段连续的伴奏（含前奏、尾奏），
-歌与歌之间 = 伴奏停下的空档（掌声 / 讲话 / 安静）。歌词只用来确认「这段音乐是哪首歌」（歌词核心），不定边界。
+按声音类别定每首歌的起止（方案见 docs/design/song_segmentation.md）：一首歌 = 包住它歌词的那一段连续音乐（含前奏、尾奏），
+后面紧跟的欢呼掌声也归它；歌与歌之间是讲话 / 欢呼 / 安静 / 过场。
 
-信号（每 0.5 s 一格）：
-  伴奏响度   伴奏 = 整场音频 − 分离出的人声
-  节拍性     伴奏起音强度前后 3 s 的周期性（音乐 0.4～0.6，掌声 / 讲话 0.1～0.3）
-  噪声度     伴奏的频谱平坦度（掌声像白噪声，高；音乐有音高，低）
-  人声响度   分离出的人声
-
-判音乐停：伴奏比这首歌（歌词核心里）的中位响度低 10 dB 以上，或者像掌声（节拍性低 + 噪声度高），持续 ≥ 1 s。
+不用响度阈值。每秒的类别来自 signals.sound_events（AudioSet 分类模型：这一秒最像音乐、讲话、欢呼还是别的），
+歌词核心来自文本匹配（segment.coarse，或 reslice 时各首已经精校好的字幕行）。
 
     .venv/bin/python -m workflow.live.music_edges lorde_acl2026          # 只算、打印每个边界的依据
     .venv/bin/python -m workflow.live.music_edges lorde_acl2026 --write  # 写 reports/music_edges.json
@@ -21,52 +16,37 @@ import numpy as np
 
 from .paths import Concert, read_json, write_json
 
-HOP = 0.5              # 一格 0.5 s
-DROP_DB = 10.0         # 比这首歌伴奏中位响度低这么多 = 音乐停了
-CLAP_BEAT, CLAP_FLAT = 0.30, 0.25   # 节拍性低于、噪声度高于这两个 = 掌声 / 人群声
-MIN_OFF = 1.0          # 音乐停至少持续这么久才算
-APPLAUSE_MAX = 8.0     # 音乐停后掌声最多留这么久
-TALK_DB = -28.0        # 人声高于这个、同时音乐停 = 讲话
-TALK_MAX = 60.0        # 歌前讲话不超过这么长，归下一首（开场白）；更长的不归任何一首
-TRANS_DB, TRANS_MIN = 4.0, 3.0   # 连着唱时的过渡：节拍掉下去、伴奏轻 ≥ 4 dB，持续 ≥ 3 s
-SHORT_GAP = 90.0       # 上一首音乐停到下一首开唱不超过这么久：两首紧挨着切，中间都归下一首
-INTRO_PAD = 1.0        # 前奏起点往前留一点
-MIN_TAIL = 6.0         # 每首最后一句之后至少留这么久（余音 + 一点掌声），下一首更早开始时让给下一首
+MUSIC, SPEECH, CHEER, OTHER = 0, 1, 2, 3
+NAMES = {MUSIC: "音乐", SPEECH: "讲话", CHEER: "欢呼", OTHER: "安静/其他"}
+SMOOTH = 5             # 类别按前后 5 秒多数投票去抖（单独一秒判成「猫头鹰」之类的不算）
+TALK_MAX = 60.0        # 规则：紧挨着前奏的歌前讲话不超过 60 s 归下一首（开场白）；更长的单独成段
+TALK_NAMED = 120.0     # 讲话里说到了下一首的歌名（「I was just born this way」）：放宽到 120 s
+TAPE_INTRO = 20.0      # 歌单在两首之间标了过场、过场音乐和前奏连成一片分不开：下一首从第一句前 20 s 开始，标人工确认
 
 
-def features(c):
-    """整场每 0.5 s：伴奏 dB、人声 dB、节拍性、噪声度。缓存 reports/music_features.npz。"""
-    import librosa
-    cache = c.dir / "reports" / "music_features.npz"
-    if cache.exists():
-        z = np.load(cache)
-        return {k: z[k] for k in z.files}
-    sr = 16000
-    mix, _ = librosa.load(str(c.audio), sr=sr, mono=True)
-    voc, _ = librosa.load(str(c.vocals), sr=sr, mono=True)
-    n = min(len(mix), len(voc))
-    inst, voc = mix[:n] - voc[:n], voc[:n]
-    hop = int(sr * HOP)
-    db = lambda x: 20 * np.log10(librosa.feature.rms(y=x, frame_length=2 * hop, hop_length=hop)[0] + 1e-6)
-    I, V = db(inst), db(voc)
-    flat = librosa.feature.spectral_flatness(y=inst, n_fft=2048, hop_length=hop)[0]
-    onset = librosa.onset.onset_strength(y=inst, sr=sr, hop_length=512)
-    ofps = sr / 512
-    beat = np.zeros(len(I))
-    lo, hi, half = int(0.3 * ofps), int(1.0 * ofps), int(3 * ofps)
-    for k in range(len(I)):
-        c0 = int(k * HOP * ofps)
-        w = onset[max(0, c0 - half): c0 + half]
-        if len(w) < 2 * hi:
-            continue
-        w = w - w.mean()
-        ac = np.correlate(w, w, "full")[len(w) - 1:]
-        beat[k] = (ac[lo:hi] / (ac[0] + 1e-9)).max()
-    m = min(len(I), len(V), len(flat), len(beat))
-    out = {"inst": I[:m], "voc": V[:m], "flat": flat[:m], "beat": beat[:m]}
-    cache.parent.mkdir(exist_ok=True)
-    np.savez(cache, **out)
+def smooth_labels(label):
+    """前后 SMOOTH 秒多数投票。"""
+    n, h = len(label), SMOOTH // 2
+    out = label.copy()
+    counts = np.zeros((4, n + 1), int)
+    for g in range(4):
+        counts[g, 1:] = np.cumsum(label == g)
+    for i in range(n):
+        a, b = max(0, i - h), min(n, i + h + 1)
+        out[i] = int(np.argmax(counts[:, b] - counts[:, a]))
     return out
+
+
+def label_runs(L, t0, t1):
+    """[t0, t1) 秒内的连续同类段 [(类别, 起, 止)]。"""
+    a, b = max(0, int(t0)), min(len(L), int(np.ceil(t1)))
+    out = []
+    for i in range(a, b):
+        if out and out[-1][0] == L[i]:
+            out[-1][2] = i + 1
+        else:
+            out.append([int(L[i]), i, i + 1])
+    return [(g, float(s), float(e)) for g, s, e in out]
 
 
 def song_rows(c):
@@ -178,114 +158,94 @@ def cores(c):
     return out
 
 
-def runs(mask, k0, k1, min_len):
-    """[k0, k1) 里连续为真、长度 ≥ min_len 格的区间 [(起, 止)]。"""
-    out, s = [], None
-    for k in range(k0, k1):
-        if mask[k] and s is None:
-            s = k
-        if (not mask[k] or k == k1 - 1) and s is not None:
-            e = k if not mask[k] else k + 1
-            if e - s >= min_len:
-                out.append((s, e))
-            s = None
-    return out
-
-
 def edges(c):
-    """每首的起止（整场时间）+ 依据。
-    上一首结束 = 最后一句之后伴奏第一次明显变小（比这首自己伴奏的中位响度低 DROP_DB，持续 ≥ 1 s）的时刻；
-    下一首开始：
-      上一首音乐停 → 下一首第一句 ≤ SHORT_GAP：紧接着上一首（中间的掌声 / 讲话 / 前奏都归下一首，讲话当开场白）
-      更长（大段讲话 / 长时间空场）：上一首留掌声 ≤ APPLAUSE_MAX；下一首从前奏开始（往回找伴奏重新响起的时刻），
-        紧挨着前奏的 ≤ TALK_MAX 讲话也归下一首；中间剩下的不归任何一首
-    连着唱（中间伴奏没停）：切在上一首最后一句后 1 s，后面的音乐算下一首前奏，标人工确认。"""
-    F = features(c)
-    T = lambda k: k * HOP
-    K = lambda t: max(0, min(len(F["inst"]) - 1, int(t / HOP)))
-    C = cores(c)
-    refs = [float(np.median(F["inst"][K(x["a"]):K(x["b"]) + 1])) for x in C]
-    talk = F["voc"] > TALK_DB
+    """reslice 用：歌词核心取各首已经精校好的字幕行。"""
+    from .signals import sound_events
+    return boundaries(sound_events(c)["label"], cores(c))
+
+
+def boundaries(label, C, tape_before=(), words=()):
+    """每首的起止（整场秒）+ 依据。label：每秒的类别（signals.sound_events），C：按顺序的歌词核心 [{name, title, a, b}]。
+
+    相邻两首之间（上一首最后一句 ~ 下一首第一句）：
+      全是音乐（连着唱）：切在两句歌词正中间，标人工确认
+      否则：上一首 = 音乐一直到第一次不是音乐，再带上紧跟着的欢呼；
+            下一首 = 第一句往回、音乐一直往回到不是音乐为止（前奏）；
+            前奏前面紧挨着的讲话（中间只隔欢呼 / 安静）≤ TALK_MAX 归下一首当开场白（中间是歌单过场时不归：那是过场旁白）
+    第一首往前、最后一首往后同样按音乐连续段找。"""
+    L = smooth_labels(np.asarray(label))
+    end_t = float(len(L))
     res = [{"name": x["name"], "title": x["title"], "core": [round(x["a"], 1), round(x["b"], 1)], "why": []} for x in C]
-    min_off = int(MIN_OFF / HOP)
-    end_t = T(len(F["inst"]) - 1)
 
-    def music_end(i, k0, k1):
-        r = runs(F["inst"] < refs[i] - DROP_DB, k0, k1, min_off)
-        return T(r[0][0]) if r else None
+    def music_back(t, floor):
+        """t 往前，音乐连续到哪里开始。"""
+        i = int(t)
+        while i - 1 >= floor and L[i - 1] == MUSIC:
+            i -= 1
+        return float(i)
 
-    def intro_start(i, k0, k1, with_talk=True):
-        """第一句之前，往回找伴奏重新响起的时刻（最后一段「伴奏变小」的结束）；前面紧挨着 ≤ TALK_MAX 的讲话也算进来
-        （第一首不算：开场前的人声多半是暖场音乐 / 主持，不是这首的开场白）。"""
-        r = runs(F["inst"] < refs[i] - DROP_DB, k0, k1, min_off)
-        intro = T(r[-1][1]) if r else T(k0)
-        start, why = intro - INTRO_PAD, f"前奏 {intro:.1f} 开始"
-        tk = [(T(s), T(e)) for s, e in runs(talk, k0, K(intro), 1)] if with_talk else []
-        if tk:
-            j = len(tk) - 1
-            while j > 0 and tk[j][0] - tk[j - 1][1] < 5:   # 讲话连成一片（中间停顿 < 5 s）往回追
-                j -= 1
-            if intro - tk[j][0] <= TALK_MAX and intro - tk[-1][1] < 10:
-                start = tk[j][0] - 0.5
-                why = f"前面 {intro - tk[j][0]:.0f} s 讲话归这首；" + why
-        return round(start, 1), why
+    def music_fwd(t, ceil):
+        """t 往后，音乐连续到哪里结束；结束后紧跟的欢呼也带上。返回 (音乐结束, 带上欢呼后的结束)。"""
+        i = int(np.ceil(t))
+        while i < ceil and L[i] == MUSIC:
+            i += 1
+        stop = i
+        while i < ceil and L[i] == CHEER:
+            i += 1
+        return float(stop), float(i)
 
-    # 第一首：往前最多 2 分钟找前奏
-    b = C[0]
-    res[0]["start"], w = intro_start(0, K(max(0.0, b["a"] - 120)), K(b["a"]), with_talk=False)
-    res[0]["why"].append(w)
+    def talk_before(t, floor):
+        """t 之前紧挨着的讲话段（中间可以隔欢呼 / 安静）开头；没有讲话返回 None。"""
+        runs = [r for r in label_runs(L, floor, t)]
+        first = None
+        for g, s, e in reversed(runs):
+            if g == SPEECH:
+                first = s
+            elif g == MUSIC:
+                break
+        return first
+
+    # 第一首
+    res[0]["start"] = music_back(C[0]["a"], 0)
+    res[0]["why"].append(f"音乐从 {res[0]['start']:.0f} 开始")
     for i in range(1, len(C)):
         a, b = C[i - 1], C[i]
-        k0, k1 = K(a["b"]), K(b["a"])
-        me = music_end(i - 1, k0, k1)
-        if me is None:   # 连着唱
-            # 中间有一段 ≥ 3 s 节拍掉下去、伴奏也轻一些（不到「停」）：是两首之间的过渡，切在过渡开始
-            # （前奏里开唱前的短停顿只有 1～2 s，不算）；没有就切在上一首最后一句后 1 s，后面的音乐算下一首前奏
-            tr = runs((F["beat"] < CLAP_BEAT) & (F["inst"] < refs[i - 1] - TRANS_DB), k0, k1, int(TRANS_MIN / HOP))
-            if tr:
-                cut = round(T(tr[0][0]), 1)
-                res[i - 1]["end"], res[i]["start"] = cut, cut
-                res[i - 1]["why"].append(f"和下一首连着唱，{cut:.1f} 起节拍掉下去 {T(tr[0][1]) - T(tr[0][0]):.0f} s（过渡），切在这里")
-                res[i]["why"].append(f"和上一首连着唱，过渡 {cut:.1f} 后算这首（前奏 {b['a'] - cut:.0f} s，需人工确认）")
-                res[i - 1]["confirm"] = res[i]["confirm"] = True
-                continue
-            cut = round(a["b"] + 1.0, 1)
+        lo, hi = a["b"], b["a"]
+        between = label_runs(L, lo, hi)
+        if all(g == MUSIC for g, _, _ in between):
+            cut = round((lo + hi) / 2, 1)
             res[i - 1]["end"], res[i]["start"] = cut, cut
-            res[i - 1]["why"].append(f"和下一首连着唱，切在最后一句后 1 s（{cut:.1f}）")
-            res[i]["why"].append(f"和上一首连着唱，上一首最后一句后的音乐算这首前奏（{b['a'] - cut:.0f} s，需人工确认）")
+            res[i - 1]["why"].append(f"和下一首连着唱（中间一直是音乐），切在两首歌词正中间 {cut:.1f}")
+            res[i]["why"].append("和上一首连着唱，切点需确认")
             res[i - 1]["confirm"] = res[i]["confirm"] = True
             continue
-        if b["a"] - me <= SHORT_GAP:
-            cut = round(me + 1.0, 1)
-            res[i - 1]["end"], res[i]["start"] = cut, cut
-            res[i - 1]["why"].append(f"音乐 {me:.1f} 停")
-            res[i]["why"].append(f"紧接上一首（音乐停后 {b['a'] - me:.0f} s 开唱，中间的掌声 / 讲话 / 前奏归这首）")
+        stop, end = music_fwd(lo, hi)
+        start = music_back(hi, stop)
+        res[i - 1]["why"].append(f"音乐 {stop:.0f} 停" + (f"，欢呼到 {end:.0f}" if end > stop else ""))
+        why = f"前奏 {start:.0f} 开始"
+        if b["name"] not in tape_before:
+            t = talk_before(start, end)
+            if t is not None:
+                said = " ".join(w for x, w in words if t <= x < hi + 10)   # 讲话最后一句常压在前奏 / 第一句上（「I was just born this way」被当成了第一句歌词）
+                named = bool(b.get("key")) and b["key"] in said.replace("'", "")
+                limit = TALK_NAMED if named else TALK_MAX
+                if start - t <= limit:
+                    why = f"前面 {start - t:.0f} s 讲话归这首（开场白{'，说到了歌名' if named else ''}）；" + why
+                    start = t
+                else:
+                    why += f"；前面有 {start - t:.0f} s 讲话，超过 {limit:.0f} s，单独成段"
         else:
-            st, w = intro_start(i, K(me + 1.0), k1)
-            res[i - 1]["end"] = round(min(me + APPLAUSE_MAX, st), 1)
-            res[i - 1]["why"].append(f"音乐 {me:.1f} 停，留掌声到 {res[i - 1]['end']:.1f}")
-            res[i]["start"] = st
-            res[i]["why"].append(w + f"；中间 {st - res[i - 1]['end']:.0f} s 不归任何一首")
-    # 每首最后一句之后至少留 MIN_TAIL（最后一个和弦的余音 + 一点掌声），除非下一首的歌 / 歌前讲话更早开始
-    # 讲话按识别出来的讲话行算（人声分轨里有人群欢呼，按能量判会把欢呼当成讲话）
-    speech = sorted(t0 for n, t0, t1, r in song_rows(c) if r.get("speech"))
-    for i in range(len(C) - 1):
-        a, b = C[i], C[i + 1]
-        limit = b["a"] - 0.5
-        sp = [t for t in speech if a["b"] + 0.5 < t < b["a"]]
-        if sp:
-            limit = min(limit, sp[0] - 0.3)
-        want = min(a["b"] + MIN_TAIL, limit)
-        if want > res[i]["end"]:
-            if abs(res[i + 1]["start"] - res[i]["end"]) < 0.05:   # 两首紧挨着：下一首开头一起往后让
-                res[i + 1]["start"] = round(want, 1)
-            res[i]["why"].append(f"最后一句后留到 {want:.1f}（余音 + 掌声，原来 {res[i]['end']:.1f}）")
-            res[i]["end"] = round(want, 1)
-    # 最后一首：音乐停 + 掌声
-    a = C[-1]
-    me = music_end(len(C) - 1, K(a["b"]), K(min(end_t, a["b"] + 120)))
-    res[-1]["end"] = round(min(end_t, (me if me is not None else a["b"] + 20) + APPLAUSE_MAX), 1)
-    res[-1]["why"].append(f"音乐 {me:.1f} 停，留掌声到 {res[-1]['end']:.1f}" if me is not None else "最后一首，按最后一句 + 掌声")
+            why += "；前面是歌单里的过场"
+            if hi - start > TAPE_INTRO and not any(g != MUSIC for g, s0, e0 in label_runs(L, start, hi)):
+                start = hi - TAPE_INTRO
+                why += f"，过场音乐和前奏连在一起，从第一句前 {TAPE_INTRO:.0f} s 开始（需确认）"
+                res[i]["confirm"] = True
+        res[i - 1]["end"] = round(min(end, start), 1)
+        res[i]["start"] = round(start, 1)
+        res[i]["why"].append(why)
+    stop, end = music_fwd(C[-1]["b"], end_t)
+    res[-1]["end"] = round(end, 1)
+    res[-1]["why"].append(f"音乐 {stop:.0f} 停" + (f"，欢呼到 {end:.0f}" if end > stop else ""))
     return res
 
 

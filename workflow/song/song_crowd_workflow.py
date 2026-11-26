@@ -104,7 +104,13 @@ def vision(video, offset, a, b, cache, key):
     if key in cache:
         return cache[key]
     imgs = frames(video, offset, a, b)
-    res = llm.vision_json(P_VISION, f"这一段在歌曲里的 {a:.0f}~{b:.0f} 秒，共 {len(imgs)} 帧，按时间顺序。", imgs, label="看画面") if imgs else {}
+    try:
+        res = llm.vision_json(P_VISION, f"这一段在歌曲里的 {a:.0f}~{b:.0f} 秒，共 {len(imgs)} 帧，按时间顺序。", imgs, label="看画面") if imgs else {}
+    except RuntimeError as exc:
+        if "DataInspectionFailed" not in str(exc):
+            raise
+        print("画面证据不可用，本段按音频、歌词和提示语判定", flush=True)
+        return {}
     cache[key] = res
     return res
 

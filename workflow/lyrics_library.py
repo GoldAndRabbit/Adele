@@ -35,14 +35,18 @@ def store(artist, title, kind, source, data):
 
 
 def genius_lookup(artist, title, url=None):
+    return reference_lookup(artist, title, 'genius', url)
+
+
+def reference_lookup(artist, title, kind, url=None):
     if not url and not (artist and title):
         return None
     with closing(connect()) as db:
         if url:
-            rows = db.execute("SELECT source,payload FROM versions WHERE kind='genius' AND source=? ORDER BY rowid DESC LIMIT 1", (url,)).fetchall()
+            rows = db.execute("SELECT source,payload FROM versions WHERE kind=? AND source=? ORDER BY rowid DESC LIMIT 1", (kind, url)).fetchall()
         else:
-            rows = db.execute("SELECT source,payload FROM versions WHERE artist=? AND title=? AND kind='genius' ORDER BY rowid DESC",
-                              (identity(artist), identity(title))).fetchall()
+            rows = db.execute("SELECT source,payload FROM versions WHERE artist=? AND title=? AND kind=? ORDER BY rowid DESC",
+                              (identity(artist), identity(title), kind)).fetchall()
     if rows and len({r[0] for r in rows}) == 1:
         return json.loads(zlib.decompress(rows[0][1]))
 
@@ -94,8 +98,8 @@ def backfill():
             if result:
                 archive_translation(d, result)
             info = read_json(d/"song.json", {}) or {}
-            facts = info.get("genius") or read_json(d/"genius_facts.json", []) or []
-            urls = info.get("genius_urls") or [(fact or {}).get("url") for fact in facts]
+            facts = info.get('reference_facts') or info.get("genius") or read_json(d/"genius_facts.json", []) or []
+            urls = info.get('lyrics_urls') or info.get("genius_urls") or [(fact or {}).get("url") for fact in facts]
             if not urls or not (d/"lyrics.txt").is_file():
                 continue
             artist, title = song_identity(d)
@@ -114,9 +118,11 @@ def backfill():
                     continue
                 parts = [(a, re.sub(r"(?m)^\[\d+·", "[", b)) for a,b in zip(texts,blocks[1:])]
             for i, ((a,b), part, url) in enumerate(zip(parts,titles,urls)):
-                if url and url.startswith(("https://genius.com/", "https://www.genius.com/")) and a.strip() and b.strip():
+                provider = ('lrclib' if url and url.startswith('https://lrclib.net/api/get/') else
+                            'genius' if url and url.startswith(('https://genius.com/', 'https://www.genius.com/')) else None)
+                if provider and a.strip() and b.strip():
                     data = dict(url=url, plain=a.strip()+"\n", sections=b.strip()+"\n", facts=facts[i] if i<len(facts) else None)
-                    store(artist, part, "genius", url, data)
+                    store(artist, part, provider, url, data)
 
 
 if __name__ == "__main__":

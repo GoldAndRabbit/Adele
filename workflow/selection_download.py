@@ -49,14 +49,14 @@ def build_queue(library):
             if video.get('is_song') and not exclusion_reason(video)]
 
 
-def probe(path):
+def probe(path, minimum=MIN_DURATION):
     result = subprocess.run(['ffprobe', '-v', 'error', '-show_entries',
                              'stream=codec_type,codec_name,width,height,r_frame_rate:format=duration,size',
                              '-of', 'json', str(path)], capture_output=True, text=True, check=True)
     info = json.loads(result.stdout)
     kinds = {stream['codec_type'] for stream in info['streams']}
-    if not {'video', 'audio'} <= kinds or float(info['format']['duration']) < MIN_DURATION:
-        raise ValueError('Downloaded media must have video, audio and at least 120 seconds')
+    if not {'video', 'audio'} <= kinds or float(info['format']['duration']) < minimum:
+        raise ValueError('Downloaded media must have video, audio and the required duration')
     return info
 
 
@@ -81,24 +81,69 @@ def verification_action(item, tail):
 
 
 def run(args):
+    retry_id = getattr(args, 'retry_failed_after_queue', None)
     storage = Path(json.loads((ROOT / 'external_storage.json').read_text())['root'])
     volume = Path('/Volumes') / storage.parts[2]
     if not volume.is_mount():
         raise RuntimeError(f'External volume is not mounted: {volume}')
+    playlist = getattr(args, 'playlist_manifest', None)
     destination = storage / 'selection-downloads'
+    if playlist:
+        if not args.concert_folder or folder_name(args.concert_folder) != args.concert_folder:
+            raise ValueError('Provide a single external concert folder name')
+        destination = storage / 'concert-downloads' / args.concert_folder
+        manifest = json.loads(Path(playlist).read_text())
+        if not manifest.get('entries') or not manifest.get('id'):
+            raise ValueError('Empty playlist manifest')
     job = destination / '_queue'
     job.mkdir(parents=True, exist_ok=True)
+    paused = job / 'PAUSED'
     with (job / 'worker.lock').open('a') as lock:
+        if retry_id:
+            print(f'{now()} Waiting for the queue to finish before retrying {retry_id}', flush=True)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if retry_id else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('A selection download worker is already running')
         queue_path = job / 'queue.json'
         if queue_path.exists():
             state = json.loads(queue_path.read_text())
+            if playlist and state.get('playlist_id') != manifest['id']:
+                raise ValueError('Playlist does not match the existing queue')
+        elif retry_id:
+            raise RuntimeError('No selection download queue to retry')
+        elif playlist:
+            items = []
+            files = list(destination.glob('*.mkv'))
+            for index, entry in enumerate(manifest['entries'], 1):
+                video_id = entry['id']
+                if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+                    raise ValueError('Invalid video ID in playlist')
+                item = dict(video_id=video_id, title=entry['title'], artist=entry.get('channel') or manifest['title'],
+                            url='https://www.youtube.com/watch?v=' + video_id, playlist_index=index,
+                            duration_seconds=entry.get('duration'), status='pending', attempts=0)
+                existing = next((f for f in files if f.name.startswith(f'{index:02d} - ')
+                                 and f.stem.endswith(f'[{video_id}]')), None)
+                if existing:
+                    item.update(status='completed', path=str(existing), media=probe(existing, 0))
+                items.append(item)
+            state = dict(created_at=now(), playlist_id=manifest['id'], items=items)
         else:
             library = json.loads((ROOT / 'web/selection-library.json').read_text())
             state = dict(created_at=now(), items=build_queue(library))
+        if retry_id:
+            if paused.exists() or state.get('status') != 'complete_with_errors' or any(
+                item['status'] not in ('completed', 'failed', 'skipped') for item in state['items']
+            ):
+                print(f'{now()} Queue did not finish with errors; retry not started', flush=True)
+                return
+            target = next((item for item in state['items']
+                           if item['video_id'] == retry_id and item['status'] == 'failed'), None)
+            if target is None:
+                print(f'{now()} No failed queue entry for {retry_id}', flush=True)
+                return
+            target['status'] = 'pending'
+            target.pop('error', None)
         resume_wait = max(0, datetime.fromisoformat(state['next_action_at']).timestamp() - time.time()) if state.get('next_action_at') else 0
         resume_reason = state.get('wait_reason') or 'scheduled wait'
         state.update(pid=os.getpid(), status='starting', error=None, updated_at=now(),
@@ -106,7 +151,7 @@ def run(args):
                                    gap_seconds=[args.gap_min, args.gap_max],
                                    batch_pause_seconds=args.batch_pause,
                                    format='bestvideo+bestaudio/best', container='mkv',
-                                   min_duration_seconds=MIN_DURATION,
+                                   min_duration_seconds=0 if playlist else MIN_DURATION,
                                    verification_cooldown_seconds=VERIFICATION_COOLDOWN,
                                    verification_retry_limit=1), destination=str(destination))
         for item in state['items']:
@@ -121,14 +166,25 @@ def run(args):
                        next_action_at=datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat())
             print(f'{now()} Waiting {seconds:.0f}s: {reason}', flush=True)
             time.sleep(seconds)
+        if getattr(args, 'resume', False):
+            paused.unlink(missing_ok=True)
+        def stop_requested():
+            if paused.exists():
+                checkpoint(status='paused', wait_reason='user pause', next_action_at=None, current=None)
+                return True
+            return False
         checkpoint()
         try:
+            if stop_requested():
+                return
             if resume_wait:
                 pause(resume_wait, resume_reason)
             # Cookie/format preflight is performed before starting this worker.
             session = cli_args(state['items'][0]['url'], browser=args.browser)
             batch_count = 0
             for item in state['items']:
+                if stop_requested():
+                    return
                 if item['status'] in ('completed', 'failed', 'skipped'):
                     continue
                 if not volume.is_mount():
@@ -139,7 +195,9 @@ def run(args):
                     pause(args.batch_pause if batch_count % args.batch_size == 0
                           else random.uniform(args.gap_min, args.gap_max),
                           'batch rest' if batch_count % args.batch_size == 0 else 'between videos')
-                artist_dir = destination / folder_name(item['artist'])
+                if stop_requested():
+                    return
+                artist_dir = destination if playlist else destination / folder_name(item['artist'])
                 artist_dir.mkdir(exist_ok=True)
                 log_path = job / (item['video_id'] + '.log')
                 receipt = job / (item['video_id'] + '.path')
@@ -149,11 +207,11 @@ def run(args):
                            '--retries', '3', '--fragment-retries', '3',
                            '--retry-sleep', 'http:exp=5:60', '--retry-sleep', 'fragment:exp=5:60',
                            '--socket-timeout', '30', '--abort-on-unavailable-fragments',
-                           '--match-filters', 'duration >= 120',
+                           *([] if playlist else ['--match-filters', 'duration >= 120']),
                            '--download-archive', str(job / 'download-archive.txt'),
                            '-f', 'bestvideo+bestaudio/best', '--merge-output-format', 'mkv',
                            '-P', str(artist_dir), '-P', f'temp:{artist_dir}',
-                           '-o', '%(title).160B [%(id)s].%(ext)s',
+                           '-o', (f"{item['playlist_index']:02d} - " if playlist else '') + '%(title).160B [%(id)s].%(ext)s',
                            '--print-to-file', 'after_move:%(filepath)s', str(receipt),
                            '--no-simulate', item['url']]
                 run_attempts = 0
@@ -169,7 +227,7 @@ def run(args):
                     if code == 0 and receipt.exists():
                         path = Path(receipt.read_text().splitlines()[-1])
                         try:
-                            media = probe(path)
+                            media = probe(path, 0) if playlist else probe(path)
                             item.update(status='completed', finished_at=now(), path=str(path), media=media)
                             checkpoint()
                             print(f"{now()} Completed {item['video_id']}", flush=True)
@@ -202,6 +260,8 @@ def run(args):
                         item.update(status='failed', error=f'Download or verification failed; see {log_path.name}')
                         checkpoint()
                 batch_count += 1
+                if stop_requested():
+                    return
                 # Stop a run of repeated failures instead of hammering the service.
                 recent = [row['status'] for row in state['items'] if row['status'] in ('completed', 'failed')]
                 if recent[-3:] == ['failed'] * 3:
@@ -215,11 +275,17 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--browser', default='chrome:Default')
+    parser.add_argument('--playlist-manifest', type=Path)
+    parser.add_argument('--concert-folder')
+    parser.add_argument('--browser', default='chrome:Default', help='选品下载使用的 Chrome 配置，可覆盖默认会话')
     parser.add_argument('--batch-size', type=int, default=5)
     parser.add_argument('--gap-min', type=int, default=60)
     parser.add_argument('--gap-max', type=int, default=120)
     parser.add_argument('--batch-pause', type=int, default=600)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--resume', action='store_true', help='清除人工暂停，接续剩余下载')
+    action.add_argument('--retry-failed-after-queue', metavar='VIDEO_ID',
+                        help='等待当前队列跑完后，仅重试指定的失败视频')
     args = parser.parse_args()
     if args.batch_size < 1 or args.gap_min < 0 or args.gap_max < args.gap_min or args.batch_pause < 0:
         parser.error('Invalid batch or interval settings')

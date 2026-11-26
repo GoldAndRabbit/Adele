@@ -37,7 +37,7 @@ def split(concert, options):
             raise ValueError("单曲必须登记原文歌名 --song-title")
         if not concert.setlist.is_file():
             item = {"idx": 1, "name": "01_" + slugify(title), "title": title,
-                    "artist": info["artist"], "kind": "song", "parts": [title], "notes": ""}
+                    "artist": info["artist"], "kind": "song", "current_batch": True, "parts": [title], "notes": ""}
             write_json(concert.setlist, {"source": "single", "items": [item]})
         lyrics.stage_lyrics(concert, args)
         if not concert.segments.is_file():
@@ -45,6 +45,10 @@ def split(concert, options):
             write_json(concert.segments, {"items": [dict(item, start=span[0], end=span[1],
                           confidence=1.0) for item in concert.song_items()], "gaps": []})
     else:
+        if options.get("cut_plan"):
+            from .cut_plan import apply_plan
+            apply_plan(concert, options["cut_plan"])
+            return
         setlist.stage_setlist(concert, args)
         lyrics.stage_lyrics(concert, args)
         # Existing confirmed segmentation is reusable; don't reload a full-show
@@ -68,16 +72,27 @@ def subtitles(concert, item, options, host):
     from workflow.song.run import run_song
     from workflow.paths import render_subtitle
     directory = concert.song_dir(item)
+    if options.get("reuse_existing_subtitles") and render_subtitle(directory).is_file() and render_subtitle(directory).stat().st_size:
+        return {"status": "reused"}
     policy = ensure_selection(concert, item)
     identity = {"source": policy["source"], "slice": policy["slice"]}
     unchanged = read_json(directory / "audio_source.json") == identity
     if not options.get("force") and unchanged and render_subtitle(directory).is_file():
         return
+    if not (directory / "lyrics.txt").is_file():
+        from .lyrics import stage_lyrics
+        errors = stage_lyrics(concert, Namespace(songs=[item["name"]], force=False))
+        if not (directory / "lyrics.txt").is_file():
+            detail = "; ".join(row["error"] for row in (errors or []))
+            raise ValueError("未获取到参考歌词：" + (detail or "歌词文件未生成"))
     if host != "local":
-        return remote_subtitles(concert, item, host=host, key=options.get("key"), force=options.get("force", False))
-    prepare_audio(concert, item, host=host, key=options.get("key"),
-                  force=options.get("force", False))
-    run_song(concert.slug, item["name"])
+        remote_subtitles(concert, item, host=host, key=options.get("key"), force=options.get("force", False))
+    else:
+        prepare_audio(concert, item, host=host, key=options.get("key"),
+                      force=options.get("force", False))
+        run_song(concert.slug, item["name"])
+    from .speech_revision import apply_reviewed
+    apply_reviewed(concert, item)
 
 
 def posting(concert, item, options, host):
@@ -102,17 +117,45 @@ def posting(concert, item, options, host):
 
 
 def preview(concert, item, options, host):
+    if options.get("revise_preview_edges"):
+        from .caption_revision import revise
+        changes = read_json(concert.dir / "workflow/preview_edge_copy.json")
+        if item["name"] in changes:
+            revise(concert, item, changes[item["name"]])
+        return
     from workflow.preview import enable_browser
+    if options.get("reuse_existing_subtitles"):
+        from workflow.paths import render_subtitle
+        directory = concert.song_dir(item)
+        captions = render_subtitle(directory)
+        if captions.is_file() and captions.stat().st_size and any(
+                path.is_file() and path.stat().st_size for path in
+                (directory / "vertical/original-selected.mp4", directory / "preview.mp4")):
+            return {"status": "reused"}
     ensure_selection(concert, item)
     enable_browser(concert, item)
 
 
 def covers(concert, item, options, host):
+    if options.get('relayout_covers'):
+        from workflow.cover_relayout import run_one
+        return run_one(concert, item, options)
     from workflow import covers as cover_stage
-    from workflow.ai_cover import reviewed_revision
+    from workflow.ai_cover import confirmed_cover_copy, reviewed_revision
     from workflow.fibo_reference import reselect
     directory = concert.song_dir(item)
-    if reviewed_revision(directory / "covers/ai") and not options.get("replace_covers"):
+    credit = confirmed_cover_copy(concert, item)
+    active = reviewed_revision(directory / "covers/ai")
+    policy = ensure_selection(concert, item)
+    plan = read_json(concert.dir / "fibo-cover-plan.json", {}).get(item["name"], {})
+    at = plan.get("source_time")
+    from workflow.reviewed_cover import cover_source_policy
+    start, end = cover_source_policy(concert, item)["slice"]
+    outside = at is not None and not start <= at < end
+    if active and not outside and not options.get("replace_covers"):
+        if active[0].get("cover_copy") != credit:
+            from workflow.cover_relayout import update_active_credit
+            return update_active_credit(concert, item, credit, options)
         from workflow.delivery_bundle import sync_cover_release
         sync_cover_release(concert, item)
         return
@@ -121,16 +164,21 @@ def covers(concert, item, options, host):
         raise ValueError("生成新封面需要 --model；已有发布封面直接复用")
     ensure_selection(concert, item)
     preview(concert, item, options, host)
-    if item["name"] not in read_json(concert.dir / "fibo-cover-plan.json", {}):
+    if outside or not plan:
         reselect(concert, item)
     folder = directory / "workflow/covers"
+    if options.get("replace_covers") and active:
+        # Scope retries to the release being replaced, so an earlier approval
+        # cannot satisfy a new request to pick a different frame.
+        folder = folder / "replacements" / active[0]["review_hash"]
     folder.mkdir(parents=True, exist_ok=True)
     queue = folder / "queue.json"
     write_json(queue, [{"slug": concert.slug, "name": item["name"]}])
     cover_stage.run(queue, Path(model), remote_config=options.get("cover_remote_config"),
                     url=options.get("url", "http://127.0.0.1:8160"),
                     auto_review=options.get("auto_review", False),
-                    replace_existing=options.get("replace_covers", False), executor_host=host)
+                    reselect_rejected=True,
+                    replace_existing=outside or options.get("replace_covers", False), executor_host=host)
     status = read_json(folder / "dual-cover-status.json", {})[concert.slug + "/" + item["name"]]
     if status["status"] == "needs_repair":
         raise RuntimeError(status.get("error") or "封面生成失败")
@@ -149,7 +197,10 @@ def delivery(concert, item, options, host):
         entry = review.load(concert).get("songs", {}).get(item["name"], {})
         if review.effective(concert, item, entry) != "approved":
             return {"status": "waiting_for_review"}
-    if products_ready(concert.song_dir(item), options.get("platforms")):
+    # An explicit rebuild must reach the producer's full input fingerprint.
+    # Existence alone cannot tell whether subtitles changed. The producer still
+    # reuses an identical fingerprint, including after a coordinator restart.
+    if not options.get('force') and products_ready(concert.song_dir(item), options.get("platforms")):
         write_bundle(concert, item)
         return {"status": "reused"}
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
@@ -162,6 +213,9 @@ def perform(stage, concert, item, options, host="local"):
     # Legacy alignment helpers use imports relative to workflow/. Keep the path
     # setup at the standard worker boundary instead of in dated batch scripts.
     sys.path.insert(0, str(ROOT / "workflow"))
+    if item is not None and options.get('start') is not None:
+        from workflow.song.reslice import trim_song
+        trim_song(concert, item, options['start'], options['end'])
     if stage not in STAGES:
         raise ValueError(f"未知工作流模块 {stage}")
     function = globals()[stage]

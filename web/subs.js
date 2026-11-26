@@ -17,6 +17,11 @@ const SUB_FONTS = {
   cjk: { family: '"PingFang SC"', ratio: 1.4 },
 };
 const CJK_RUN = /([　-〿㐀-鿿＀-￯]+)/;
+const SPEECH_SUBTITLE_COLOR = "#FFD666";
+
+function speechCaptionText(text, isSpeech) {
+  return isSpeech ? text.trimEnd().replace(/(?:。|(?<!\.)\.)$/, "") : text;
+}
 
 // &HAABBGGRR -> CSS 颜色
 function assColor(c) {
@@ -39,7 +44,7 @@ function parseAss(text) {
     else if (line.startsWith("PlayResY:")) info.playResY = +line.split(":")[1];
     else if (line.startsWith("Style:")) {
       const f = line.slice(6).split(",").map((x) => x.trim());
-      info.styles[f[0]] = { size: +f[2], color: assRgba(f[3]) || assColor(f[3]), outline: +f[16], marginL: +f[19], marginR: +f[20], marginV: +f[21],
+      info.styles[f[0]] = { size: +f[2], color: f[0] === "Speech" ? SPEECH_SUBTITLE_COLOR : assRgba(f[3]) || assColor(f[3]), outline: +f[16], marginL: +f[19], marginR: +f[20], marginV: +f[21],
         align: +f[18] || 2, box: +f[15] === 3 ? assRgba(f[5]) : null };   // align 7~9 顶部；BorderStyle 3 = 底条
     } else if (line.startsWith("Dialogue:")) {
       const f = line.slice(9).split(",");
@@ -187,12 +192,13 @@ class SubRenderer {
           for (const l of lines.filter((l) => l && l.text)) {
             const size = l.size || st.size;
             this.maxW = el.maxW;
-            const wrapped = this.wrap(l.text, size);
+            const speech = e.style === "Speech";
+            const wrapped = this.wrap(speechCaptionText(l.text, speech), size);
             for (const text of wrapped) {
               const div = document.createElement("div");
               div.style.lineHeight = `${size * this.ky}px`;
               div.style.fontSize = `${this.font("a", size).px}px`;   // 行的 strut 和英文同字号，否则基线对齐会把行距撑大
-              if (l.spans && wrapped.length === 1) {   // 带行内颜色、没被折行：按段画
+              if (!speech && l.spans && wrapped.length === 1) {   // 带行内颜色、没被折行：按段画
                 const parts = l.spans.map((sp, i) => ({ ...sp, text: i === 0 ? sp.text.trimStart() : sp.text }));
                 for (const sp of parts) {
                   for (const el2 of this.run(sp.text, size)) {
@@ -245,7 +251,7 @@ class SubOverlay extends SubRenderer {
     new ResizeObserver(fit).observe(video);
     video.addEventListener("loadedmetadata", fit);
     const tick = () => {
-      const t = video.currentTime - this.offset - (this.delay || 0);   // delay：整体往后挪（秒），审核页切换提前量用
+      const t = video.currentTime - this.offset;
       this.render(this.ass.events.filter((x) => t >= x.start && t < x.end));
     };
     video.addEventListener("timeupdate", tick);

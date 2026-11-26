@@ -3,6 +3,8 @@ import unittest
 from unittest.mock import patch
 
 from post_bili import finalize_collection as collection
+from post_bili import batch
+from unittest.mock import Mock
 
 
 class CollectionGroupingTests(unittest.TestCase):
@@ -16,8 +18,18 @@ class CollectionGroupingTests(unittest.TestCase):
         with patch.object(collection, 'season', side_effect=[json.dumps([disabled]), json.dumps([enabled])]), \
                 patch.object(collection, 'season_edit') as edit:
             self.assertEqual(collection.grouped_season(123), enabled)
-        edit.assert_called_once_with('edit', {
-            'season': enabled['season'], 'sorts': [{'id': 456, 'sort': 1}]})
+        edit.assert_called_once_with('section/switch', {'season_id': 123, 'no_section': 0})
+
+    def test_group_toggle_uses_form_endpoint_without_rewriting_metadata(self):
+        response = Mock()
+        response.json.return_value = {'code': 0}
+        with patch('post_bili.upload.bili_cookies', return_value={'bili_jct': 'test-csrf'}), \
+                patch('requests.post', return_value=response) as request:
+            batch.season_edit('section/switch', {'season_id': 123, 'no_section': 0})
+        args, kwargs = request.call_args
+        self.assertTrue(args[0].endswith('/season/section/switch'))
+        self.assertEqual(kwargs['data'], {'season_id': 123, 'no_section': 0, 'csrf': 'test-csrf'})
+        self.assertNotIn('json', kwargs)
 
     def test_existing_groups_are_reused(self):
         enabled = self.row(0)

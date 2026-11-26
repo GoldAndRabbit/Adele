@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from workflow.vertical_cover import cover_frame_filter
 from PIL import Image
 from workflow.cover_eye_review import inspect_eyes
 from workflow.live.paths import read_json,write_json
@@ -13,12 +14,15 @@ def add_identity_detail(concert,item,spec):
     directory=concert.song_dir(item)/'covers/ai'
     source=Path(spec['source']);at=spec['source_time']
     identity=dict(source=str(source),mtime=source.stat().st_mtime_ns,bytes=source.stat().st_size,time=at)
+    filters = cover_frame_filter(source, "null")
+    if filters != "null":
+        identity["color_filter"] = filters
     token=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:16]
     native=directory/'references'/('native-'+token+'.png')
     if not native.is_file():
         pending=native.with_name(native.stem+'.pending.png')
         subprocess.run(['ffmpeg','-nostdin','-v','error','-ss',str(at),'-i',str(source),
-                        '-frames:v','1','-pix_fmt','rgb24','-compression_level','3','-y',str(pending)],
+                        '-frames:v','1','-vf',filters,'-pix_fmt','rgb24','-compression_level','3','-y',str(pending)],
                        check=True,timeout=120)
         pending.replace(native)
     faces=inspect_eyes(native)
@@ -26,8 +30,6 @@ def add_identity_detail(concert,item,spec):
     faces=[f for f in faces if f['width']>=.035]
     if not faces:return spec
     face=min(faces,key=lambda f:abs(f['x']+f['width']/2-x))
-    if face['check_closed']:
-        return spec
     with Image.open(native) as image:
         w,h=image.size;cx=face['x']+face['width']/2;cy=face['y']+face['height']/2
         dx=face['width']*.95;dy=face['height']*.85
@@ -40,16 +42,17 @@ def add_identity_detail(concert,item,spec):
     identity.update(native_sha256=hashlib.sha256(native.read_bytes()).hexdigest(),face_box=box,
                     face_reference=spec['face_reference'])
     write_json(native.with_suffix('.json'),identity)
-    spec['prompt_override']=('Make a delicate luminous oil painting of the full wide composition in <image_1>. '
+    spec['prompt_override']=('Make a delicate luminous oil painting of the full original composition in <image_1>. '
         '<image_2> is ONLY a close detail of the SAME main singer from the SAME frame, not a second person. '
-        'Keep the exact wide camera framing, subject size, full costume, pose and all original stage objects from <image_1>. '
+        'Keep the exact camera framing, subject size, visible costume, pose and all original objects from <image_1>. '
+        'Never expand the shot to reveal body parts, hands, clothing or props outside the source frame. '
         'Do not zoom in to the face. Use <image_2> only to preserve the singer\'s facial identity, eyelids, hair, '
         'expression. Preserve a microphone only if it is actually visible in <image_1>; '
         'never introduce a microphone, instrument or stage equipment absent from the source. '
-        'Keep the exact colored stage illumination on the face from <image_1>; '
+        'Keep the exact colored illumination on the face from <image_1>; '
         'do not recolor the skin or neutralize red or blue light. Keep natural smooth facial anatomy with very fine '
         'restrained brushwork; preserve exact visible hands and motion blur. Use broader luminous strokes only on '
-        'clothing and stage surfaces. '+spec['scene_note']+
+        'clothing and visible surfaces. '+spec['scene_note']+
         ' Leave dark, empty, hazy and blurred background areas dark, empty, hazy and blurred. '
         'No invented people, faces or instruments. Remove all lettering, broadcast logos and borders.')
     return spec

@@ -2,9 +2,10 @@
 from pathlib import Path
 import subprocess
 import tempfile
+from workflow.vertical_cover import cover_frame_filter
 from PIL import Image, ImageDraw
 from workflow.live.paths import ROOT, read_json, write_json
-from workflow.templates import COVER_SIZES as SIZES
+from workflow.templates import BILI_COVER_SIZES as SIZES
 BASE = ROOT / 'work/fibo-batch'
 
 def sample(concert, item, policy=None):
@@ -21,6 +22,8 @@ def sample(concert, item, policy=None):
     from workflow.browser_library import source_identity
     decoder = policy.get("audio_decoder") or read_json(concert.info, {}).get("audio_decoder")
     use_clip = clip.is_file() and read_json(clip.parent / "source.json") == source_identity(source, policy["slice"], decoder)
+    filters = cover_frame_filter(clip if use_clip else source, "scale=1280:-2")
+    marker["frame_filter"] = filters
     if end <= start:
         raise ValueError("Invalid song range")
     if read_json(folder / "source.json") == marker and (folder / "frames.jpg").is_file():
@@ -34,7 +37,7 @@ def sample(concert, item, policy=None):
             at = round(start + offset, 3)
             frame = Path(tmp) / f"{j:02d}.jpg"
             subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", str(round(offset,3) if use_clip else at),
-                            "-i", str(clip if use_clip else source), "-frames:v", "1", "-vf", "scale=1280:-2",
+                            "-i", str(clip if use_clip else source), "-frames:v", "1", "-vf", filters,
                             "-q:v", "2", str(frame)], check=True, capture_output=True, timeout=90)
             with Image.open(frame) as im:
                 im.thumbnail((179, 99))

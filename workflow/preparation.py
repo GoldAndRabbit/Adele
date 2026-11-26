@@ -8,6 +8,59 @@ from workflow.live.paths import ROOT, SEP_PY, read_json, write_json
 from workflow.sources import ensure_selection
 from workflow.runtime import sha
 
+SUBTITLE_ENV = ('ALIYUN_BAILIAN_API_KEY', 'DEEPSEEK_API_KEY', 'LLM_PROVIDER',
+                'OPENAI_BASE_URL', 'TRANSLATE_MODEL', 'LLM_EFFORT')
+
+
+def runtime_environment():
+    """Only subtitle-provider configuration crosses encrypted SSH stdin.
+
+    Never place credentials in command arguments, log messages or remote files.
+    The child process loses this environment when that one song exits.
+    """
+    import os
+    import sys
+    sys.path.insert(0, str(ROOT / 'workflow'))
+    import llm
+    llm.load_env()
+    return {name: os.environ[name] for name in SUBTITLE_ENV if os.environ.get(name)}
+
+
+def install_runtime_environment(values):
+    import os
+    if not isinstance(values, dict) or any(name not in SUBTITLE_ENV or not isinstance(value, str)
+                                          for name, value in values.items()):
+        raise ValueError('字幕运行配置包含未允许的字段')
+    os.environ.update(values)
+
+
+def check_subtitle_runtime():
+    """Fail before expensive separation if the selected Mac lacks dependencies."""
+    import importlib
+    import sys
+    modules = ('pysubs2', 'openai', 'pyworld', 'rapidfuzz', 'pykakasi', 'regex',
+               'cv2', 'dotenv', 'psutil', 'librosa', 'soundfile', 'torch', 'torchaudio', 'PIL')
+    for module in modules:
+        try:
+            importlib.import_module(module)
+        except ImportError as error:
+            raise RuntimeError('字幕环境缺少 ' + module + '；请安装 requirements-subtitles.txt') from error
+    if not (ROOT / 'models/yunet/face_detection_yunet_2023mar.onnx').is_file():
+        raise RuntimeError('字幕环境缺少水印避脸模型 yunet')
+    import torch
+    if not (Path(torch.hub.get_dir()) / 'checkpoints/model.pt').is_file():
+        raise RuntimeError('字幕环境缺少 MMS 强制对齐模型')
+    if not (ROOT / 'workflow/song/glossary.json').is_file():
+        raise RuntimeError('字幕环境缺少全局翻译用词规则')
+    sys.path.insert(0, str(ROOT / 'workflow'))
+    import llm
+    import os
+    llm.load_env()
+    for name in ('ALIYUN_BAILIAN_API_KEY', 'DEEPSEEK_API_KEY'):
+        if not os.environ.get(name):
+            raise RuntimeError('字幕环境未配置 ' + name)
+    print('字幕运行环境已就绪', flush=True)
+
 
 def prepare_audio(concert, item, *, host="local", key=None, force=False):
     import soundfile as sf
@@ -46,6 +99,8 @@ def prepare_audio(concert, item, *, host="local", key=None, force=False):
     if abs(sf.info(str(audio)).duration - sf.info(str(temporary)).duration) > .3:
         raise ValueError("人声分离结果时长不符，保留已有定稿")
     temporary.replace(vocals)
+    if not unchanged:
+        (directory / "reports/asr31_cache.json").unlink(missing_ok=True)
     for name in ("beats.npy", "pitch.npz", "stereo.npz"):
         (directory / "reports" / name).unlink(missing_ok=True)
     song = read_json(directory / "song.json", {})
@@ -58,8 +113,9 @@ def remote_subtitles(concert, item, *, host, key=None, force=False):
     """Run separation AND alignment on the selected Mac, then return results.
 
     The worker receives a song clip and the current formal modules. Model and
-    provider environments stay installed on that Mac; no credentials are copied
-    or printed. Manual revisions are checked again before installing the return.
+    provider libraries stay installed on that Mac. Required provider settings
+    travel through encrypted stdin into process memory, never files or logs.
+    Manual revisions are checked again before installing the return.
     """
     import shutil
     from workflow.delivery import Remote
@@ -74,9 +130,11 @@ def remote_subtitles(concert, item, *, host, key=None, force=False):
     # Existing GPU runtime owns its models and credentials. All calls use the
     # same standard modules as local processing, in an isolated project tree.
     bootstrap = """from pathlib import Path
-import sys
+import sys,shutil
 root=Path.home()/sys.argv[1]
 installed=Path.home()/'Library/Caches/adele/subtitle-worker'
+if shutil.disk_usage(root).free < 8*1024**3:
+    raise RuntimeError('副机内置盘可用空间不足8GiB')
 for name,target in [('models',installed/'models'),('.venv',installed/'venv'),
                     ('.venv-sep',installed/'venv'),('.env',installed/'.env')]:
     dst=root/name
@@ -84,6 +142,20 @@ for name,target in [('models',installed/'models'),('.venv',installed/'venv'),
 """
     remote.command("python3", "-c", bootstrap, remote.repo)
     remote.command("test", "-x", base + "/venv/bin/python")
+    remote.command("mkdir", "-p", base + "/models/yunet")
+    remote.sync(ROOT / "models/yunet/face_detection_yunet_2023mar.onnx",
+                host + ":" + base + "/models/yunet/")
+    import os
+    alignment = Path(os.environ.get('TORCH_HOME') or Path.home() / '.cache/torch') / 'hub/checkpoints/model.pt'
+    if not alignment.is_file():
+        raise FileNotFoundError('主机缺少已缓存的 MMS 强制对齐模型')
+    remote.command("mkdir", "-p", ".cache/torch/hub/checkpoints")
+    remote.sync(alignment, host + ":.cache/torch/hub/checkpoints/")
+    command_prefix = (f'export PATH=/opt/homebrew/bin:$PATH; cd "$HOME/{remote.repo}" && '
+                      f'"$HOME/{base}/venv/bin/python" -u -m workflow.preparation --env-stdin ')
+    import json
+    environment = json.dumps(runtime_environment())
+    remote.command("sh", "-c", command_prefix + "--check-runtime", input=environment, text=True)
     song_path = f"{remote.repo}/concerts/{concert.slug}/songs/{item['name']}"
     remote.command("mkdir", "-p", song_path)
     # Copy only bounded song data, with no product, model or full-concert trees.
@@ -109,10 +181,8 @@ for name,target in [('models',installed/'models'),('.venv',installed/'venv'),
         remote.sync(folder / name, host + ":" + f"{remote.repo}/concerts/{concert.slug}/")
     remote.sync(folder / "song.json", host + ":" + song_path + "/")
     # One GPU model/song at a time; subprocess completion releases its memory.
-    command = (f'export PATH=/opt/homebrew/bin:$PATH; cd "$HOME/{remote.repo}" && '
-               f'"$HOME/{base}/venv/bin/python" -m workflow.preparation '
-               + shlex.join([concert.slug, item["name"]]))
-    remote.command("sh", "-c", command)
+    command = command_prefix + shlex.join([concert.slug, item["name"]])
+    remote.command("sh", "-c", command, input=environment, text=True)
     returned = folder / "returned"
     returned.mkdir()
     for name in ("subs", "watermark.json", "title_translation.json", "vocals.wav", "audio.flac"):
@@ -130,6 +200,14 @@ for name,target in [('models',installed/'models'),('.venv',installed/'venv'),
         else:
             src.replace(dst)
     write_json(directory / "audio_source.json", {"source": policy["source"], "slice": policy["slice"]})
+    # Returned results are installed; do not accumulate hundreds of source,
+    # vocal and audio copies on the second Mac during library-sized batches.
+    # This run's directory contains symlinks to installed models/credentials;
+    # removing it unlinks those links and never follows them into the runtime.
+    try:
+        remote.command("rm", "-rf", "--", remote.repo)
+    except subprocess.SubprocessError:
+        write_json(folder / "cleanup_pending.json", {"host": host, "directory": remote.repo})
 
 
 def subtitle_worker(slug, name):
@@ -151,4 +229,12 @@ def subtitle_worker(slug, name):
 
 if __name__ == "__main__":
     import sys
-    subtitle_worker(*sys.argv[1:])
+    args = sys.argv[1:]
+    if args and args[0] == '--env-stdin':
+        import json
+        install_runtime_environment(json.load(sys.stdin))
+        args = args[1:]
+    if args == ['--check-runtime']:
+        check_subtitle_runtime()
+    else:
+        subtitle_worker(*args)

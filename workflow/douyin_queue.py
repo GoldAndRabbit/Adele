@@ -110,7 +110,7 @@ async def next_batch():
         ).get("status") != "confirmed"]
         if not remaining:
             if any(not row["posted"] for row in rows):
-                enqueue_collection(batch)
+                enqueue_collection(batch, explicit=True)
             continue
         slug = batch["slug"]
         for row in remaining:
@@ -126,7 +126,7 @@ async def next_batch():
                         dict(batch=slug, song=row["name"], total=len(rows))):
                     return
             print("DONE", slug, row["name"], flush=True)
-        enqueue_collection(batch)
+        enqueue_collection(batch, explicit=True)
         print("BATCH_UPLOADED", slug, "COLLECTION_QUEUED", flush=True)
     write_json(QUEUE / "status.json", dict(status="uploads_complete"))
     print("UPLOADS_COMPLETE", flush=True)

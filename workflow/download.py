@@ -39,7 +39,8 @@ def stage_download(a, w):
              ["--write-subs", "--sub-langs", "all,-live_chat,-danmaku", "--convert-subs", "srt"]),
            "--remux-video", "mp4", "-o", str(source_dir / "source.%(ext)s"),
            "-o", "subtitle:" + str(w / "source.%(ext)s")]
-    if shutil.which("aria2c"):   # YouTube 单连接常被限速到几百 KB/s；aria2c 16 路并发快好几倍
+    # Keep browser-authenticated requests on yt-dlp’s native HTTP session.
+    if "--downloader" not in session and shutil.which("aria2c"):
         try:
             run(cmd + ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 16 -s 16 -k 1M", a.url])
         except subprocess.CalledProcessError:   # aria2c 偶尔整个文件失败退出（Stan RRHOF 的音轨）：换 yt-dlp 自己的下载器再来一次

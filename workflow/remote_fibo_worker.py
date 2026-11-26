@@ -7,6 +7,11 @@ from pathlib import Path
 import subprocess
 import sys
 
+try:
+    from .fibo_geometry import output_size
+except ImportError:
+    from fibo_geometry import output_size
+
 
 def main():
     request = Path(sys.argv[1]).resolve()
@@ -29,13 +34,16 @@ def main():
                    for name, value in hashes.items()):
                 return
         argv = list(job['args'])
+        aspect = job.get('source_aspect_ratio') or (float(argv[argv.index('--width')+1]) / float(argv[argv.index('--height')+1]))
+        cap = job.get('size_cap') or [768, 432]       # 默认沿用副机的保守上限；请求里显式给了才放开
+        width, height = output_size(aspect, max_width=cap[0], max_pixels=cap[0] * cap[1])
         start = argv.index('--image-paths')+1
         end = next((i for i in range(start,len(argv)) if argv[i].startswith('--')),len(argv))
         argv[start:end] = [str(request.parent/name) for name in (job.get('images') or {'reference.png':None})]
         for flag, value in [('--model', base/'model-q4'),
                             ('--image-paths', request.parent/'reference.png'),
                             ('--output', request.parent/'master.png'),
-                            ('--width', '768'), ('--height', '432')]:
+                            ('--width', str(width)), ('--height', str(height))]:
             argv[argv.index(flag)+1] = str(value)
         argv.extend(['--quantize', '4'])
         env = dict(os.environ, HF_HUB_OFFLINE='1', TOKENIZERS_PARALLELISM='false',

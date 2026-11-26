@@ -7,6 +7,7 @@ import os
 import errno
 import re
 
+from workflow.templates import BILI_COVER_SIZES
 from workflow.live.paths import ROOT, read_json
 from workflow.templates import cover_filename
 
@@ -52,10 +53,10 @@ def active_cover_set(directory):
     # Use four finished exports from the same active master, even during a regeneration.
     ai = directory / "covers/ai"
     variants = read_json(ai / "variants.json", [])
-    required = {("bili-ai", "16x9"), ("bili-ai", "4x3"), ("douyin-ai", "3x4"), ("douyin-ai", "4x3")}
+    required = set(BILI_COVER_SIZES)
     for master in read_json(ai / "masters.json", []):
         files = {(row["platform"], row["ratio"]): (ai / row["file"]).resolve()
                  for row in variants if row["master"] == master["file"]}
         if required <= files.keys() and all(files[key].is_file() for key in required):
-            return files
+            return {key: files[key] for key in required}
     return {}

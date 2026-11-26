@@ -1,7 +1,7 @@
 """Validate the exact publication copy reviewed for a batch item."""
 import hashlib
 import json
-from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX, TAG_MAX, TAG_LEN
+from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX, valid_tags
 
 
 def fingerprint(title, description, tags):
@@ -21,8 +21,8 @@ def issues(fields, policy, *, require_review=True):
     event = policy.get("required_event")
     if not DESC_MIN <= len(desc.strip()) <= DESC_MAX or len([p for p in desc.splitlines() if p.strip()]) < 3:
         errors.append("简介需有歌曲、演出、歌词解读等段落，共 1800–2000 字")
-    if len(tags) != TAG_MAX or len({t.strip().casefold() for t in tags}) != TAG_MAX or any(not t.strip() or len(t) > TAG_LEN for t in tags):
-        errors.append("需有 12 个不重复且各不超过 20 字的标签")
+    if not valid_tags(tags):
+        errors.append("需有 1 至 12 个不重复且各不超过 20 字的标签")
     if "音乐分享官" not in tags or (event and event not in tags):
         errors.append("标签缺少活动或演出名称")
     if require_review and policy.get("reviewed_fingerprint") != fingerprint(title, desc, tags):

@@ -25,6 +25,14 @@ const hms = (t) => {
   const H = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
   return `${H}:${String(m).padStart(2, "0")}:${s.toFixed(1).padStart(4, "0")}`;
 };
+const formatYoutubeViews = value => {
+  const match = String(value ?? "").match(/([\d,.]+)\s*(billion|million|thousand)?\s*views?/i);
+  if (!match) return value;
+  const units = {billion: 1e9, million: 1e6, thousand: 1e3};
+  const unit = match[2]?.toLowerCase();
+  const count = Number(match[1].replaceAll(",", "")) * (units[unit] || 1);
+  return (unit ? "约 " : "") + new Intl.NumberFormat("zh-CN", {notation:"compact", maximumFractionDigits:2}).format(count);
+};
 const api = async (p, body) => {
   const r = await fetch(p, body === undefined ? undefined
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -44,16 +52,25 @@ const state = { concerts: [], concert: null, song: null, cleanup: [] };
 
 // 页面级 tab 保留工作流视图，切回时继续当前场次和歌曲。
 const flowTabs = [...document.querySelectorAll("[data-flow]")];
-function selectFlow(flow) {
-  const selecting = flow === "selection";
-  $("#app").hidden = selecting;
-  $("#selection-flow").hidden = !selecting;
+const musicFrame = $("#music-flow iframe");
+function selectFlow(flow, remember = true) {
+  if (remember) {
+    const url = new URL(location.href);
+    url.searchParams.set("flow", flow);
+    history.replaceState(history.state, "", url);
+  }
   for (const tab of flowTabs) {
     const active = tab.dataset.flow === flow;
     tab.setAttribute("aria-selected", String(active));
     tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
   }
-  if (selecting) document.querySelectorAll("#app video, #app audio").forEach(media => media.pause());
+  if (flow !== "workflow") document.querySelectorAll("#app video, #app audio").forEach(media => media.pause());
+  if (flow === "music" && !musicFrame.hasAttribute("src")) musicFrame.src = musicFrame.dataset.src;
+  if (flow !== "music" && musicFrame.hasAttribute("src")) {
+    musicFrame.contentWindow.postMessage("pause-music-preview", new URL(musicFrame.src).origin);
+  }
+  document.dispatchEvent(new CustomEvent("flowchange", { detail: { flow } }));
 }
 for (const tab of flowTabs) {
   tab.addEventListener("click", () => selectFlow(tab.dataset.flow));
@@ -65,6 +82,16 @@ for (const tab of flowTabs) {
     selectFlow(flowTabs[index].dataset.flow);
     flowTabs[index].focus();
   });
+}
+
+{
+  const requested = new URLSearchParams(location.search).get("flow");
+  const hasFlow = flowTabs.some(tab => tab.dataset.flow === requested);
+  const initial = hasFlow ? requested : (location.hash && location.hash !== "#/" ? "workflow" : "music");
+  selectFlow(initial, false);
+  if (initial === "selection" || initial === "cover-ab") {
+    document.addEventListener("DOMContentLoaded", () => selectFlow(initial, false));
+  }
 }
 
 // ---------------------------------------------------------------- sidebar
@@ -98,11 +125,15 @@ librarySort.addEventListener("change", () => {
   renderSidebar(parseRoute());
 });
 
+function isSinglesRoute(route) {
+  return Boolean(state.concerts.find(group => group.slug === route.slug)?.kind
+    || /^(?:artist_|singles(?:_|$)|super_bowl_halftime$)/.test(route.slug || ""));
+}
+
 function renderNavigation(route) {
   const input = $("#song-search");
   const query = searchText(input.value);
-  const active = state.concerts.find(group => group.slug === route.slug);
-  const singles = Boolean(active?.kind || /^singles(?:_|$)/.test(route.slug || ""));
+  const singles = isSinglesRoute(route);
   const compareNames = new Intl.Collator("en", {numeric:true, sensitivity:"base"});
   const groups = state.concerts.filter(group => Boolean(group.kind) === singles).sort((a, b) => {
     if (librarySort.value !== "default") {
@@ -126,12 +157,16 @@ function renderNavigation(route) {
       const total = x.tracks.length;
       const done = x.tracks.filter(track => track.dual_products_ready).length;
       const previews = x.tracks.filter(track => track.portrait_preview_ready).length;
+      const awaitingSubtitles = x.tracks.filter(track => track.selection_preview && !track.portrait_preview_ready).length;
       const covers = x.tracks.filter(track => track.platform_covers_ready).length;
       const progressClass = count => "group-value " + (count === 0 ? "progress-empty" : count === total ? "progress-complete" : "progress-partial");
       return h("a", {href: `#/${x.slug}${x.kind ? "" : "/~album-covers"}`, class: "group-link group-columns" + (x.slug === route.slug ? " active" : "")},
         h("span", {class:"group-name"}, x.title, h("small", {class:"name-fps"}, " " + fpsLabel(x.kind ? x.tracks.map(track => track.fps) : [x.fps]))),
-        h("span", {class:progressClass(previews), title:`可播放预览：${previews}/${total} 首`}, `${previews}/${total}`),
-        h("span", {class:progressClass(covers), title:`B站和抖音封面均已生成：${covers}/${total} 首`}, `${covers}/${total}`),
+        h("span", {class:progressClass(previews), title:awaitingSubtitles
+          ? `字幕预览 ${previews}/${total} 首，${awaitingSubtitles} 首待精校`
+          : `可播放预览：${previews}/${total} 首`}, `${previews}/${total}`,
+          awaitingSubtitles ? h("small", {class:"preview-awaiting"}, `待精校 ${awaitingSubtitles}`) : null),
+        h("span", {class:progressClass(covers), title:`B站两种比例封面已生成：${covers}/${total} 首`}, `${covers}/${total}`),
         h("span", {class:progressClass(done), title:`${(x.delivery_platforms || ["bilibili", "douyin"]).map(p => p === "bilibili" ? "B站" : "抖音").join("和")}成片：${done}/${total} 首`}, `${done}/${total}`));
     }));
     return;
@@ -151,8 +186,7 @@ for (const tab of document.querySelectorAll("[data-library]")) {
   tab.addEventListener("click", () => {
     const singles = tab.dataset.library === "single";
     const current = parseRoute();
-    const group = state.concerts.find(row => row.slug === current.slug);
-    const wasSingles = Boolean(group?.kind || /^singles(?:_|$)/.test(current.slug || ""));
+    const wasSingles = isSinglesRoute(current);
     if (wasSingles === singles) return;
     lastLibraryGroup[wasSingles] = location.hash;
     const first = state.concerts.find(row => Boolean(row.kind) === singles);
@@ -176,12 +210,12 @@ function renderSidebar(route) {
   const kind = state.concerts.find(x => x.slug === route.slug)?.kind;
   const album = h("li", {}, h("a", {href:`#/${c.slug}/~album-covers`,
     class:"album-preview-link" + (route.name === "~album-covers" ? " active" : "")}, "合集信息和全部封面信息"));
-  // 曲目列表始终按显示编号排列，不跟随左侧场次的日期排序。
+  // 跟随后端给出的歌单顺序。
   const orderedItems = c.items.filter(it => it.kind === "song")
     .sort((a, b) => Number(songNumbers.get(a.name)) - Number(songNumbers.get(b.name)));
-  ul.replaceChildren(album, ...(c.has_cover_pool ? [pool] : []), ...orderedItems.map((it) => {
+  ul.replaceChildren(album, ...(c.has_cover_pool ? [pool] : []), ...orderedItems.flatMap((it, index) => {
     const s = songs[it.name];
-    const warn = s.start == null || (s.confidence != null && s.confidence < 0.5) || s.needs_refine;
+    const warn = !s.selection_preview && (s.start == null || (s.confidence != null && s.confidence < 0.5) || s.needs_refine);
     const source = kind === "artist" ? s.notes : c.info.title;
     const artist = s.artist || c.info.artist;
     const prefix = artist && artist + " - ";
@@ -191,15 +225,26 @@ function renderSidebar(route) {
     const badge = (text, ready, status, extraClass = "") => h("span", {
       class: `song-cover-status ${extraClass}${ready ? " selected" : ""}`, title: status, "aria-label": status
     }, ready == null ? "…" : text);
-    return h("li", {class: "song-row"}, h("a", { href: `#/${c.slug}/${it.name}`, class: route.name === it.name ? "active" : null, title: label },
+    const seconds = Number.isFinite(s.cut_duration) ? Math.round(s.cut_duration) : null;
+    const duration = seconds == null ? "—" : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    const heading = h("span", {class: "song-row-heading"},
       h("span", {class:"song-number"}, songNumbers.get(it.name)),
       h("span", { class: "song-list-title" }, it.title),
       h("span", { class: "song-list-badges" },
-        badge("封", s.platform_covers_ready, s.platform_covers_ready ? "双平台封面已生成" : "双平台封面待生成", "portrait-badge"),
-        badge("字", s.subtitles_ready, s.subtitles_ready ? "已产出字幕" : "尚未产出字幕"),
-        badge("详", s.post_ready, s.post_ready ? "抖音投稿文案已就绪" : "待补抖音投稿信息"),
-        badge("成", s.dual_products_ready, s.dual_products_ready ? "双平台成片已就绪" : "双平台成片待完成", "portrait-badge")),
-      warn ? h("span", { class: "warn", title: s.needs_refine ? "边界改过，需要重跑精校" : "定位置信度低" }, "⚠") : null));
+        badge("封", s.platform_covers_ready, s.platform_covers_ready ? "B站封面已生成" : "B站封面待生成", "portrait-badge"),
+        badge("字", s.subtitles_ready, s.subtitles_ready ? "已产出字幕" : s.selection_preview ? "待精校字幕" : "尚未产出字幕"),
+        s.selection_preview ? null : badge("详", s.post_ready, s.post_ready ? "抖音投稿文案已就绪" : "待补抖音投稿信息"),
+        badge("成", s.dual_products_ready, kind === "artist"
+          ? (s.dual_products_ready ? "成片已就绪" : "成片待制作")
+          : (s.dual_products_ready ? "双平台成片已就绪" : "双平台成片待完成"), "portrait-badge")),
+      warn ? h("span", { class: "warn", title: s.needs_refine ? "边界改过，需要重跑精校" : "定位置信度低" }, "⚠") : null);
+    const row = h("li", {class: "song-row"}, h("a", { href: `#/${c.slug}/${it.name}`, class: route.name === it.name ? "active" : null, title: label },
+      heading, h("span", {class: "song-list-duration", "aria-label": `切片时长 ${duration}`}, duration)));
+    const previous = index && songs[orderedItems[index - 1].name];
+    if (previous && !(s.current_batch || s.selection_preview) && (previous.current_batch || previous.selection_preview)) {
+      return [h("li", {class:"song-batch-divider"}, "历史曲目"), row];
+    }
+    return [row];
   }));
 }
 
@@ -252,12 +297,12 @@ function coverPathFields(platform, selected, generated = {}) {
 function postPane(song) {
   const post = song.bili_upload ? JSON.parse(song.bili_upload) : {};
   const title = post["标题"] || "";
-  const fields = [["标题", title], ["合集显示名称", post["合集显示名称"]], ["歌手中文昵称", post["歌手中文昵称"]], ["简介", post["简介"]],
+  const fields = [["标题", title], ["合集显示名称", post["合集显示名称"]], ["歌手中文昵称", post["歌手中文昵称"]], ["封面第二行文案", post["封面第二行文案"] || "待补文案"], ["简介", post["简介"]],
     ["标签", post["标签"]], ["分区", post["分区名称"]], ["转载来源", post["转载来源"]],
     ...renderInfo({...post["制作记录"], render_host: post["制作机器"]}),
     ["输入成品路径", post["视频文件"]],
     ...coverPathFields("bili", {"4x3":post["封面4:3"], "16x9":post["封面16:9"]}, post["已生成封面路径"]),
-    ...Object.entries(post).filter(([key]) => !["标题","合集显示名称","标题字符数","简介字符数","歌手中文昵称","简介","标签","分区名称","转载来源","制作机器","制作记录","视频文件","已生成封面路径","封面16:9","封面4:3"].includes(key))
+    ...Object.entries(post).filter(([key]) => !["标题","合集显示名称","标题字符数","简介字符数","歌手中文昵称","封面第二行文案","简介","标签","分区名称","转载来源","制作机器","制作记录","视频文件","已生成封面路径","封面16:9","封面4:3"].includes(key))
       .map(([key,value]) => [key, value == null || value === "" ? "未设置" : typeof value === "boolean" ? (value ? "开" : "关") : String(value)]),
     ["完整投稿 JSON", JSON.stringify(post, null, 2)]].filter(([, value]) => value?.length);
   if (!fields.length) return h("div", {class: "post-info"}, "这首歌暂无投稿内容。");
@@ -370,17 +415,17 @@ function productTimeline(data) {
 
 function reviewColumns(horizontalPanes, portrait, lyrics, song, players) {
   const watermarks = h("div", {class:"review-notes preview-watermarks"}, watermarkPane(song));
-  const reviewNotes = h("div", {class:"review-notes review-side-notes"}, notesPane(song, players));
+  const reviewNotes = h("div", {class:"review-notes review-side-notes"}, notesPane(song, players), watermarks);
   const horizontal = h("div", {class:"review-horizontal-videos"}, ...horizontalPanes);
   const upper = h("div", {class:"review-horizontal-group"}, horizontal);
   const left = h("div", {class:"review-left"}, reviewNotes, upper, lyrics);
   const posting = h("div", {class:"review-posting"}, postingPane(song));
-  const column = h("div", {class:"review-left-column"}, left, watermarks);
+  const column = h("div", {class:"review-left-column"}, left);
   const el = h("div", {class:"top stacked-review"}, column, portrait, posting);
   function resizeColumns() {
     const height = portrait.getBoundingClientRect().height;
-    if (height > 0) {
-      left.style.height = height + "px";
+    if (height > 0 || portrait.hidden) {
+      left.style.height = Math.max(height, horizontal.offsetHeight + (lyrics ? Math.max(360, Math.round(window.innerHeight * 0.55)) : 0)) + "px";
       const available = window.innerHeight - posting.getBoundingClientRect().top - 16;
       posting.style.maxHeight = Math.max(height, available) + "px";
     }
@@ -406,7 +451,7 @@ function submissionVersions(c, song) {
       data.status === "running" ? (data.stage || "正在制作") : "暂无" + label);
     const video = h("video", {src:item.url, controls:true, playsinline:true, preload:"none",
       class:"final-video", "aria-label":label, style:`aspect-ratio:${item.width}/${item.height}`});
-    players.push({video, offset:-(item.start || 0), start:item.start || 0,
+    if (!data.inputs_changed) players.push({video, offset:-(item.start || 0), start:item.start || 0,
       end:(item.start || 0) + item.duration, delay:() => 0});
     state.cleanup.push(() => { video.pause(); video.removeAttribute("src"); video.load(); });
     fileDetails.push(h("section", {class:"submission-file"}, h("strong", {}, label),
@@ -416,7 +461,9 @@ function submissionVersions(c, song) {
       revealFinal(c, song, "products/" + item.file), h("p", {}, item.path)));
     return video;
   }
-  const horizontal = h("div", {class:"pane original-player"}, output("bilibili", "横屏B站版"));
+  const horizontal = h("div", {class:"pane original-player"},
+    data.inputs_changed ? h("p", {class:"previous-product-warning"}, "当前播放旧成品。校准字幕或切点已有更新，成品待重制。") : null,
+    output("bilibili", "横屏B站版"));
   const portrait = h("div", {class:"review-right"}, h("div", {class:"pane portrait-player"}, output("douyin", "竖屏抖音版")));
   const lyrics = h("div", {class:"pane lyrics-pane"},
     song.exp ? expTable(song.exp, players) : h("div", {class:"empty"}, "暂无字幕"));
@@ -490,7 +537,7 @@ function douyinPane(song) {
   const cover = post.selected_cover;
   const fields = [
     ["短标题", post.title], ["完整标题", post.title_full], ["歌手中文昵称", post.nicknames_zh],
-    ["作品描述", post.description], ["话题", post.hashtags], ...renderInfo(post),
+    ["封面第二行文案", post.cover_subtitle || "待补文案"], ["作品描述", post.description], ["话题", post.hashtags], ...renderInfo(post),
     ["输入成品路径", post.input_video_path],
     ...coverPathFields("douyin", {"3x4":cover?.path, "4x3":cover?.wide_path}, post.generated_cover_paths),
     ["自主声明", post.declaration], ["发布设置参考", post.publish_settings],
@@ -667,16 +714,115 @@ function coverDesignPane(c, s) {
   return {el:h("div", {class:"cover-design"}, tabs, ...panels), open:()=>select(0)};
 }
 
+function playOriginal(file) {
+  document.querySelectorAll("video").forEach(v => v.pause());
+  const video = h("video", {controls:true, playsinline:true, "aria-label":file.filename});
+  const message = h("p", {hidden:true, role:"status"});
+  const seek = h("input", {type:"range", min:0, max:file.duration, step:1, value:0, "aria-label":"原片播放位置"});
+  const position = h("span");
+  let offset = 0;
+  function play(at) {
+    offset = at;
+    video.src = file.native ? file.play_url : file.play_url + "?start=" + at;
+    message.hidden = true;
+    video.play().catch(() => {});
+  }
+  video.addEventListener("timeupdate", () => {
+    const time = Math.min(file.duration, offset + video.currentTime);
+    if (!seek.matches(":active")) seek.value = time;
+    position.textContent = hms(time) + " / " + hms(file.duration);
+  });
+  video.addEventListener("error", () => {
+    message.textContent = "原片播放失败，请检查原片是否可读取。";
+    message.hidden = false;
+  });
+  seek.addEventListener("change", () => play(Number(seek.value)));
+  const dialog = h("dialog", {class:"original-dialog", "aria-label":"原片播放"},
+    h("header", {}, h("strong", {}, file.filename), h("button", {type:"button", class:"btn mini", onclick:() => dialog.close()}, "关闭")),
+    video, file.native ? null : h("div", {class:"original-seek"}, seek, position), message);
+  function dismiss() { if (dialog.open) dialog.close(); }
+  dialog.addEventListener("click", e => { if (e.target === dialog) dismiss(); });
+  dialog.addEventListener("close", () => {
+    video.pause(); video.removeAttribute("src"); video.load(); dialog.remove();
+    window.removeEventListener("hashchange", dismiss);
+  }, {once:true});
+  window.addEventListener("hashchange", dismiss);
+  document.body.append(dialog);
+  dialog.showModal();
+  play(0);
+}
+
+function sourceSpecFields(sourceFormat) {
+  return h("div", {class:"source-specs", "aria-label":"原片规格"},
+    ...(sourceFormat?.files || [sourceFormat || {}]).map(file =>
+      h("div", {class:"source-file-specs"},
+        ...[["filename", "原始文件"], ["resolution", "原片分辨率"], ["fps", "原片帧率"], ["audio", "原片音频格式"]].map(([key, label]) => {
+          const value = (file[key] || "未知") + (key === "filename" && file.size_gb != null ? ` · ${file.size_gb} GB` : "");
+          if (key === "filename" && file.play_url) return h("button", {type:"button", class:"source-spec source-filename",
+            title:"播放原片 · " + file.filename, onclick:() => playOriginal(file)}, value);
+          return h("span", {class:"source-spec" + (key === "filename" ? " source-filename" : ""), title:label + " " + value}, value);
+        }))));
+}
+
+function youtubeFields(song) {
+  const {views, views_as_of: asOf, duration, published_date: publishedDate} = song.youtube_metadata || {};
+  const field = (label, value, title) => value ? h("span", {title}, label + " ", h("strong", {}, value)) : null;
+  return h("div", {class:"workflow-youtube-id"},
+    h("span", {}, "YouTube ID ", h("code", {}, song.youtube_id || "未记录")),
+    field("播放量", views && formatYoutubeViews(views), asOf ? `选品数据采集于 ${asOf}` : null),
+    field("时长", duration), field("发布日期", publishedDate),
+    views && asOf ? h("span", {}, `${asOf} 快照`) : null);
+}
+
+function songReviewHeader(song, tabs, context, copyContext, showYoutube) {
+  const title = h("div", {class:"card-title", title:[song.title, context].filter(Boolean).join(" · ")},
+    song.title, context ? h("small", {}, context) : null);
+  const copyTitle = h("button", {type:"button", class:"btn mini posting-copy", "aria-label":"复制标题", onclick:async () => {
+    try {
+      await navigator.clipboard.writeText([song.title, copyContext].filter(Boolean).join(" "));
+      copyTitle.textContent = "已复制";
+    } catch {
+      copyTitle.textContent = "复制失败";
+    }
+  }}, "复制标题");
+  return h("div", {class:"card-head review-header"},
+    h("div", {class:"review-header-tools"}, tabs, title, copyTitle),
+    showYoutube ? youtubeFields(song) : null, sourceSpecFields(song.source_format));
+}
+
 async function viewSong(route, prefetched) {
-  const c = prefetched?.concert || state.concert;
-  const s = prefetched || await api(`/api/concerts/${c.slug}/songs/${route.name}`);
+  const s = prefetched || await api(`/api/concerts/${route.slug}/songs/${route.name}`);
+  const c = s.concert || state.concert;
   if (parseRoute().slug !== route.slug || parseRoute().name !== route.name) return;
   state.song = s;
+  if (s.selection_preview) {
+    const tabs = h("div", {class:"song-tabs", role:"tablist", "aria-label":"单曲审核"},
+      h("button", {role:"tab", "aria-selected":"true"}, "字幕"),
+      h("button", {role:"tab", "aria-selected":"false", disabled:true, title:"投稿资料待制作"}, "投稿"),
+      h("button", {role:"tab", "aria-selected":"false", disabled:true, title:"封面待制作"}, "封面"));
+    const head = songReviewHeader(s, tabs, s.artist, s.artist, true);
+    document.title = s.title;
+    if (!s.preview) {
+      const original = h("button", {class:"btn", type:"button", onclick:() =>
+        window.dispatchEvent(new CustomEvent("selection-preview:open", {detail:s.youtube_id}))}, "播放原片");
+      $("#view").replaceChildren(h("div", {class:"card song-review-card"}, head,
+        h("section", {class:"empty", role:"tabpanel"}, h("p", {}, "精校字幕预览待完成"), original)));
+      return;
+    }
+    const player = await videoPane(c, s, route.at);
+    await player.setAss?.(s.ass);
+    if (state.song !== s || parseRoute().slug !== route.slug || parseRoute().name !== route.name) return;
+    state.activeReviewVideo = player.video;
+    const lyrics = s.exp ? h("div", {class:"pane lyrics-pane"}, expTable(s.exp, [player])) : null;
+    $("#view").replaceChildren(h("div", {class:"card song-review-card"}, head,
+      h("section", {role:"tabpanel"}, h("div", {class:"top selection-song-review"}, player.el, lyrics))));
+    return;
+  }
   let refreshing = false;
   const refreshTimer = setInterval(async () => {
     if (document.hidden || refreshing || state.song !== s) return;
     refreshing = true;
-    try { await refreshPosting(s, route.slug); }
+    try { await refreshPosting(s, c.slug); }
     catch (error) { console.warn("投稿资料同步失败", error); }
     finally { refreshing = false; }
   }, 10000);
@@ -688,17 +834,6 @@ async function viewSong(route, prefetched) {
   const version = /^official music video$/i.test(source || "") ? "官方 MV" : source;
   const context = [artist && !version?.toLowerCase().startsWith(artist.toLowerCase()) ? artist : null, version]
     .filter(Boolean).join(" · ");
-  const copyTitle = h("button", {type:"button", class:"btn mini posting-copy", "aria-label":"复制标题", onclick:async () => {
-    try { await navigator.clipboard.writeText([s.title, groupedSingle ? context : c.info.title].filter(Boolean).join(" ")); copyTitle.textContent = "已复制"; }
-    catch { copyTitle.textContent = "复制失败"; }
-  }}, "复制标题");
-  const sourceSpecs = h("div", {class:"source-specs", "aria-label":"原片规格"},
-      ...(s.source_format?.files || [s.source_format || {}]).map(file =>
-        h("div", {class:"source-file-specs"},
-          ...[["filename", "原始文件"], ["resolution", "原片分辨率"], ["fps", "原片帧率"], ["audio", "原片音频格式"]].map(([key, label]) => {
-            const value = (file[key] || "未知") + (key === "filename" && file.size_gb != null ? ` · ${file.size_gb} GB` : "");
-            return h("span", {class:"source-spec" + (key === "filename" ? " source-filename" : ""), title:label + " " + value}, value);
-          }))));
   // 布局：上面 左 视频 / 右 歌词和翻译（跟着播放滚动）；中间 成品 + B 站投稿 JSON；下面 候选封面（没有成品时 JSON + 封面一行）
   const player = await videoPane(c, s, route.at);
   // 歌词栏：逐句表格；视频上的字幕用诗意版（和成品一致），这首没有诗意版时用直译版
@@ -707,14 +842,15 @@ async function viewSong(route, prefetched) {
   const portrait = s.vertical_preview;
   const players = [];
   let portraitPane, livePortrait;
-  if (s.browser_portrait) {
+  const showPortrait = new URLSearchParams(location.search).has("portrait");
+  if (showPortrait && s.browser_portrait) {
     const live = livePortrait = browserPortrait({...s.browser_portrait, watermark:s.watermark});
     player.addPeer?.(live.video);
     players.push({video: live.video, offset: -s.browser_portrait.start, delay: () => 0,
       start: s.browser_portrait.start});
     state.cleanup.push(live.destroy);
     portraitPane = live.el;
-  } else if (portrait) {
+  } else if (showPortrait && portrait) {
     const portraitVideo = portrait ? h("video", {controls: true, playsinline: true, preload: "metadata",
       src: portrait.url, "aria-label": s.title + "竖屏预览"}) : null;
     if (portraitVideo) {
@@ -731,7 +867,8 @@ async function viewSong(route, prefetched) {
   const originals = s.originals || (s.source_review && s.preview
     ? [{key: "ts", label: "TS 原片片段", url: s.preview, format: s.preview_format, start: 0}] : []);
   for (const source of originals) {
-    const shared = livePortrait && source.url === s.browser_portrait.url;
+    const browserSource = source.url && source.url === s.browser_portrait?.url;
+    const shared = livePortrait && browserSource;
     const video = shared ? livePortrait.video : source.url ? h("video", {src: source.url, controls: true, playsinline: true,
       preload: "metadata", "aria-label": s.title + " " + source.label}) : null;
     if (shared) {
@@ -745,7 +882,7 @@ async function viewSong(route, prefetched) {
     if (video && !shared) {
       player.addPeer?.(video);
       // The old cut has a different clock: do not seek it with TS subtitle times.
-      if (source.key === "ts") players.push({video, offset: -source.start, delay: () => 0, start: source.start});
+      if (browserSource || source.key === "ts") players.push({video, offset: -source.start, delay: () => 0, start: source.start});
       state.cleanup.push(() => { video.pause(); video.removeAttribute("src"); video.load(); });
     }
     const marks = (s.source_differences || []).map(difference => {
@@ -757,7 +894,8 @@ async function viewSong(route, prefetched) {
         }}, `${fmt(start)}–${fmt(end)}`), h("small", {}, difference.label));
     });
     let originalStage = video;
-    if (shared && x) {
+    if (browserSource && !shared) applyPreviewCrop(video, s.browser_portrait.preview_crop);
+    if (browserSource && x) {
       if (s.browser_portrait.horizontal_caption_band) {
         const band = horizontalCaptionBand(video, s.browser_portrait);
         originalStage = band.el;
@@ -768,7 +906,7 @@ async function viewSong(route, prefetched) {
         new SubOverlay(originalStage, video, ass, -source.start);
       }
     }
-    if (shared) {
+    if (browserSource) {
       if (originalStage === video) originalStage = h("div", {class:"stage"}, video);
       attachHorizontalWatermark(video.parentElement, video, s.watermark, source.start || 0, s.browser_portrait.preview_crop);
     }
@@ -815,10 +953,14 @@ async function viewSong(route, prefetched) {
     x ? expTable(x, targets) : h("div", {class: "empty"}, "还没有字幕（refine 阶段）"));
   const reviewLyrics = lyricsPane(players);
   const reviewPortrait = h("div", {class:"review-right"},
-    portraitPane || h("div", {class:"empty"}, "暂无竖屏预览"), releasePane);
+    portraitPane, releasePane);
   const {el:reviewLayout, reviewNotes} = reviewColumns(
     originalPanes.length ? originalPanes : [h("div", {class:"empty"}, "暂无横屏预览")],
     reviewPortrait, reviewLyrics, s, players);
+  if (!portraitPane && !releasePane) {
+    reviewPortrait.hidden = true;
+    reviewLayout.classList.add("horizontal-review-only");
+  }
   const coverDesign = coverDesignPane(c, s);
   const sections = [["字幕", h("section", {}, reviewLayout, finishedVideos)]];
   sections.push(["投稿", h("section", {}, submissionVersions(c, s))],
@@ -845,10 +987,13 @@ async function viewSong(route, prefetched) {
   if (route.at != null && players[0]?.video) {
     players[0].video.currentTime = Math.max(0, players[0].offset + route.at + players[0].delay());
   }
-  const title = h("div", {class:"card-title", title:[s.title, context].filter(Boolean).join(" · ")},
-    s.title, context ? h("small", {}, context) : null);
-  const head = h("div", {class:"card-head review-header"},
-    h("div", {class:"review-header-tools"}, tabs, title, copyTitle), sourceSpecs);
+  const head = songReviewHeader(s, tabs, context, groupedSingle ? context : c.info.title, s.is_single || groupedSingle);
+  if (s.browser_portrait || portrait) {
+    const url = new URL(location.href);
+    if (showPortrait) url.searchParams.delete("portrait");
+    else url.searchParams.set("portrait", "1");
+    head.append(h("a", {class:"btn mini", href:url.href}, showPortrait ? "仅看横屏" : "查看竖屏预览"));
+  }
   if (s.content_review?.hold_reason) {
     head.append(h("small", {class:"source-difference"}, s.content_review.hold_reason));
   }
@@ -1072,26 +1217,12 @@ async function videoPane(c, s, at) {
       subSwitch.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.m === m));
     } }, label)));
 
-  // 整体提前量：字幕文件里已经统一提前 BAKED_LEAD；切换时整体往后 / 往前挪，播放中立即生效，只影响预览
-  const BAKED_LEAD = 0.2;
-  const LEADS = [[0.8, "提前 0.8s"], [0, "不提前"]];
-  let lead = LEADS[0][0];   // 默认提前 0.8s
-  try { const v = parseFloat(localStorage.getItem("subLead")); if (LEADS.some(([x]) => x === v)) lead = v; } catch (e) { /* 无痕模式 */ }
-  const applyLead = () => { if (overlay) { overlay.delay = BAKED_LEAD - lead; overlay.tick(); } };
-  const leadSwitch = h("div", { class: "seg" }, ...LEADS.map(([v, label]) =>
-    h("button", { "data-v": v, class: v === lead ? "on" : null, onclick: () => {
-      lead = v;
-      try { localStorage.setItem("subLead", String(v)); } catch (e) { /* 无痕模式 */ }
-      applyLead();
-      leadSwitch.querySelectorAll("button").forEach((b) => b.classList.toggle("on", Number(b.dataset.v) === v));
-    } }, label)));
-  applyLead();
   const el = h("div", { class: "pane" },
     // 字幕预览版：720p 预览视频 + 网页上叠字幕（只用来核字幕和边界，不是成品；成品 4K 在下面）
-    h("div", { class: "pane-title" }, "字幕预览版", h("span", { class: "pane-sub" }, "字幕叠加预览，用来核字幕和起止点")),
+    h("div", { class: "pane-title" }, "字幕预览版", h("span", { class: "pane-sub" },
+      "预览字幕字号较大，位置靠近画面中间，用于核对字幕和起止点。成品字幕整体靠近画面下沿，并额外加一行中文。")),
     stage, formatLabel(s.preview_format),
     h("div", { class: "toolbar tight" },
-      leadSwitch,
       h("div", { class: "spacer" }),
       subSwitch,
       h("button", { class: "btn", onclick: () => toggleFullscreen(stage) }, "⛶")));
@@ -1128,10 +1259,10 @@ async function videoPane(c, s, at) {
     const ass = parseAss(await (await fetch(url, { cache: "no-store" })).text());
     if (overlay) overlay.setAss(ass);
     else overlay = new SubOverlay(stage, video, ass, subOffset);
-    applyLead();   // 里面会立即画一次（视频可能已经跳到位，暂停时不会再有 timeupdate）
+    overlay.tick();   // 里面会立即画一次（视频可能已经跳到位，暂停时不会再有 timeupdate）
   };
   return { el, finals, video, offset: subOffset, setAss,
-    addPeer(peer) { players.push(peer); solo(peer); }, delay: () => BAKED_LEAD - lead };
+    addPeer(peer) { players.push(peer); solo(peer); }, delay: () => 0 };
 }
 
 // 逐句字幕与 Genius 原句对照
@@ -1143,13 +1274,14 @@ const langLabel = (r) => h("span", { class: "lang", title: LANG[r.lang] ? LANG[r
 // 唱法：唱 / 说唱 / 讲话（按音高稳定度 + 语速判断）
 const STYLE = { sing: ["唱", ""], rap: ["说唱", "rap"], speech: ["讲话", "speech"], crowd: ["观众合唱?", "crowd"],
   title: ["歌名歌手", ""], wm: ["水印", "wm"], crowd_ok: ["观众合唱", "crowd"], crowdseg: ["合唱检测", "crowdseg"] };
-const styleLabel = (r) => h("span", { class: `style ${(STYLE[r.style] || ["", ""])[1]}`,
+const styleLabel = (r) => h("span", { class: `style ${r.speech && r.verdict !== "title" ? "speech" : (STYLE[r.style] || ["", ""])[1]}`,
   title: r.style === "crowd" ? `人声左右声道相关性比本首中位低 ${-r.steady}（观众合唱是现场环境话筒收的，左右差别大），而且没有很准地对上 Genius；估计，请审听`
     : r.steady != null ? `音高稳定度 ${r.steady}（唱歌停在音上，高；说唱 / 讲话音高一直在滑，低）` : "" },
   r.speech && r.verdict !== "title" ? "讲话" : (STYLE[r.style] || [""])[0]);
 function expTable(x, players) {
   const offset = players[0]?.offset || 0;
   const data = x.rows;
+  const displayCaption = (text, row) => speechCaptionText(text || "", row.speech && row.verdict !== "title");
   // 直译版中文（只显示，不在页面上编辑：修改都通过对话由我改定稿表）：定稿 / 审校改过的标出来，顶部注释挂在下面
   const zh2Cell = (r) => {
     const issues = r.zh_issues || [];
@@ -1157,7 +1289,7 @@ function expTable(x, players) {
       issues.length ? h("span", { class: "zh-badge rev", title: issues.map((i) => `${i.type}：${i.problem}\n原：${i.from}\n改：${i.fix}`).join("\n\n") },
         "审校改") : null];
     const td = h("td", { class: "zh zh2" },
-      r.zh2 || "", ...badge, r.note ? h("div", { class: "note-line" }, r.note) : null);
+      displayCaption(r.zh2, r), ...badge, r.note ? h("div", { class: "note-line" }, r.note) : null);
     return td;
   };
   const hasZh2 = data.some((r) => r.zh2);
@@ -1185,15 +1317,15 @@ function expTable(x, players) {
     langLabel(r), styleLabel(r)),
   h("td", { class: "g gcol" }, r.genius || (r.verdict === "title" || r.speech ? "" : h("span", { class: "none" }, "（Genius 没有）"))),
   h("td", { class: "heard" }, r.verdict === "title" ? h("span", { class: "none" }, r.strategy) : r.qwen || ""),
-  h("td", { class: "o" }, r.text || h("span", { class: "none" }, "（没有字幕）"),
+  h("td", { class: "o" }, displayCaption(r.text, r) || h("span", { class: "none" }, "（没有字幕）"),
     r.credit ? h("div", { class: "credit" }, r.credit) : null,
     // 合唱检测行：这一段排进去的合唱字幕（时间按播放器时间）
     ...(r.crowdseg ? [["合唱字幕", r.crowd_lines]].filter(([, ls]) => ls).map(([label, ls]) =>
       h("div", { class: "seg-lines" }, h("div", { class: "seg-label" }, label),
         ...(ls.length ? ls.map((l) => h("div", {}, h("span", { class: "seg-t" }, fmtMs(Math.round((l.start + (offset || 0)) * 1000))), l.text))
           : [h("div", { class: "none" }, "（没有）")]))) : [])),
-  ...(hasZh3 ? [h("td", { class: "zh zh3" }, r.zh3 || "")] : []),
-  hasZh2 ? zh2Cell(r) : h("td", { class: "zh" }, r.zh || "")));
+  ...(hasZh3 ? [h("td", { class: "zh zh3" }, displayCaption(r.zh3, r))] : []),
+  hasZh2 ? zh2Cell(r) : h("td", { class: "zh" }, displayCaption(r.zh, r))));
   const wrap = h("div", { class: "table-wrap" }, h("table", { class: "lines-table exp-table" },
     h("thead", {}, h("tr", {}, h("th", {title:"时间 / 语言 / 唱法"}, "时间"),
       h("th", { class: "gcol" }, "Genius 原句"), h("th", {}, M.asr),
@@ -1239,7 +1371,7 @@ async function viewAlbumCovers(route) {
   $("#view").replaceChildren(h("p", {class:"hint"}, "正在加载合集信息和封面…"));
   const endpoint = `/api/concerts/${route.slug}/album_covers?fresh=true`;
   const controller = new AbortController();
-  const cacheKey = "album-covers-v3:" + route.slug;
+  const cacheKey = "album-covers-bili-v1:" + route.slug;
   let revision, loading = false, collectionDirty = false;
   try {
     const cached = localStorage.getItem(cacheKey);
@@ -1320,7 +1452,9 @@ async function viewAlbumCovers(route) {
           h("a", {class:"btn mini", href:url, download:"B站合集封面.jpg"}, "下载合集封面"),
           h("div", {class:"collection-image-path"}, h("small", {class:"hint"}, "图片路径"),
             h("code", {}, path || "—"), copyField("复制图片路径", {value:path || ""}))] :
-          [h("p", {class:"hint"}, "当前还没有 B站横屏封面对应的 AI 原始帧，生成后将自动使用第一张。")]));
+          [data.artist_collection
+            ? h("div", {class:"album-cover-missing landscape", role:"img", "aria-label":"暂无合集封面"})
+            : h("p", {class:"hint"}, "当前还没有 B站横屏封面对应的 AI 原始帧，生成后将自动使用第一张。")]));
       };
       showCover(info.cover_url, info.cover_path);
       const save = h("button", {type:"submit", class:"btn primary"}, "保存合集信息并更新封面");
@@ -1364,22 +1498,25 @@ async function viewAlbumCovers(route) {
           catch { copy.textContent = "复制失败"; }
         }}, "复制");
       return h("article", {class:"album-cover-item"},
-        ...[[cover.url, "B站 16:9", "landscape"], [cover.portrait_url, "抖音 3:4", "portrait"]].map(([url, label, layout]) => {
+        cover.updated ? h("div", {class:"album-cover-updated", title:"封面更新时间（年月日时分）"}, cover.updated) : null,
+        ...[[cover.url, "B站 16:9", "landscape"], [cover.bili_4x3_url, "B站 4:3", "bili-4x3"]].map(([url, label, layout]) => {
           const title = cover.title + " · " + label;
           return url ? h("button", {type:"button", class:"album-cover-image " + layout, title,
             onclick:()=>enlarge({url, title})}, h("img", {src:coverThumbnail(url), alt:title, loading:"lazy", decoding:"async"}))
-            : h("div", {class:"album-cover-missing " + layout}, "暂无" + label + "封面");
+            : h("div", {class:"album-cover-missing " + layout, role:"img", "aria-label":"暂无" + label + "封面"},
+                data.artist_collection ? null : "暂无" + label + "封面");
         }),
         h("div", {class:"album-cover-caption"},
           h("a", {href:`#/${route.slug}/${cover.name}`, title:cover.title}, String(cover.number).padStart(2,"0") + " " + cover.title), copy));
     }));
-    const copyConcert = h("button", {type:"button", class:"btn mini posting-copy", "aria-label":"复制演唱会名称", onclick:async () => {
+    const copyLabel = data.artist_collection ? "复制歌手名称" : "复制演唱会名称";
+    const copyConcert = h("button", {type:"button", class:"btn mini posting-copy", "aria-label":copyLabel, onclick:async () => {
       try { await navigator.clipboard.writeText(data.title); copyConcert.textContent = "已复制"; }
       catch { copyConcert.textContent = "复制失败"; }
-    }}, "复制演唱会名称");
+    }}, copyLabel);
     $("#view").replaceChildren(h("section", {class:"card album-covers"},
       h("div", {class:"card-head"}, h("strong", {}, "合集信息和全部封面信息"),
-        h("small", {}, data.title + " · 上方 B站 16:9 · 下方 抖音 3:4 · 两版齐全 " + data.covers.filter(cover=>cover.url && cover.portrait_url).length + "/" + data.covers.length), copyConcert),
+        h("small", {}, data.title + " · 上方 B站 16:9 · 下方 B站 4:3 · 两版齐全 " + data.covers.filter(cover=>cover.url && cover.bili_4x3_url).length + "/" + data.covers.length), copyConcert),
       collection, h("h3", {class:"album-all-heading"}, "全部封面信息"), grid, dialog));
   }
 }
@@ -1518,11 +1655,9 @@ async function render() {
   if (state.video) { state.video.pause(); state.video.removeAttribute("src"); state.video.load(); state.video = null; }
   state.activeReviewVideo = null;
   const route = parseRoute();
-  const singleGroup = state.concerts.find(group => group.slug === route.slug)?.kind
-    || /^(?:artist_|singles(?:_|$)|super_bowl_halftime$)/.test(route.slug || "");
-  if (route.slug && !route.name && !singleGroup) {
+  if (route.slug && !route.name && !isSinglesRoute(route)) {
     route.name = "~album-covers";
-    history.replaceState(null, "", `#/${route.slug}/${route.name}`);
+    if (!$("#app").hidden) history.replaceState(null, "", `#/${route.slug}/${route.name}`);
   }
   if (route.name) $("#sidebar").classList.remove("open");
   if (!route.slug) { $("#view").replaceChildren(h("div", { class: "empty" }, "concerts/ 下还没有场次")); return; }
@@ -1565,7 +1700,7 @@ async function render() {
       const first = state.concert.songs[0];
       if (!first) { $("#view").replaceChildren(h("div", {class:"empty"}, "这场还没有歌曲")); return; }
       route.name = first.name;
-      history.replaceState(null, "", `#/${route.slug}/${route.name}`);
+      if (!$("#app").hidden) history.replaceState(null, "", `#/${route.slug}/${route.name}`);
       renderSidebar(route);
       await viewSong(route);
     }
@@ -1599,7 +1734,7 @@ window.addEventListener("keydown", (e) => {
 window.addEventListener("hashchange", render);
 
 (async () => {
-  const indexKey = "concert-index-v2";
+  const indexKey = "concert-index-v3";
   try {
     const cached = JSON.parse(localStorage.getItem(indexKey));
     if (Array.isArray(cached)) state.concerts = cached;
@@ -1609,14 +1744,33 @@ window.addEventListener("hashchange", render);
   // Start the current view and the library independently. Slow external-disk
   // metadata must not hold back navigation or the cached cover thumbnails.
   if (direct) render();
-  try {
-    state.concerts = await api("/api/concerts?progress=true");
-    try { localStorage.setItem(indexKey, JSON.stringify(state.concerts)); } catch { /* 存储空间不足 */ }
-    if (!direct || !parseRoute().slug || initial.slug !== parseRoute().slug) render();
-    else renderSidebar(parseRoute());
-  } catch (err) {
-    $("#concerts").textContent = "场次列表加载失败：" + err.message;
-    if (!direct && !state.concerts.length) $("#view").replaceChildren(h("div", {class:"empty"},
-      "场次列表暂时无法读取。", h("button", {class:"btn", onclick:() => location.reload()}, "重新加载")));
+  let loading = false;
+  let pending = false;
+  let initialized = false;
+  async function refreshIndex() {
+    if (loading) { pending = true; return; }
+    loading = true;
+    try {
+      // 首次带 progress：服务端先回旧快照并在后台重扫，扫完经 library-events 再通知这里。
+      state.concerts = await api(initialized ? "/api/concerts" : "/api/concerts?progress=true");
+      try { localStorage.setItem(indexKey, JSON.stringify(state.concerts)); } catch { /* 存储空间不足 */ }
+      if (initialized) renderNavigation(parseRoute());
+      else if (!direct || !parseRoute().slug || initial.slug !== parseRoute().slug) render();
+      else renderSidebar(parseRoute());
+      initialized = true;
+    } catch (err) {
+      $("#concerts").textContent = "场次列表加载失败：" + err.message;
+      if (!direct && !state.concerts.length) $("#view").replaceChildren(h("div", {class:"empty"},
+        "场次列表暂时无法读取。", h("button", {class:"btn", onclick:() => location.reload()}, "重新加载")));
+    } finally {
+      loading = false;
+      if (pending) { pending = false; void refreshIndex(); }
+    }
   }
+  const events = new EventSource("/api/library-events");
+  let revision;
+  events.onmessage = ({data}) => {
+    if (data !== revision) { revision = data; void refreshIndex(); }
+  };
+  events.onerror = () => { if (!initialized && !loading) void refreshIndex(); };
 })();

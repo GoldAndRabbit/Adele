@@ -3,10 +3,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from post_bili.receipt import archive_stale_receipt, current_receipt, receipt_matches, video_identity
-from post_bili.full_library import reconcile_submission, submit_song, upload_batch
+from post_bili.full_library import reconcile_submission, submit_song, upload_batch, wait_for_posting_cooldown
 from post_bili.upload import DEFAULTS, to_page, from_page
 from workflow.live.paths import write_json
 
@@ -19,6 +19,11 @@ class ReceiptVersionTests(unittest.TestCase):
         claimed_patch.start()
         self.addCleanup(claimed_patch.stop)
         self.song = Path(self.temp.name)
+        queue = patch("post_bili.rating_danmaku_queue.QUEUE", self.song / "rating")
+        wake = patch("post_bili.rating_danmaku_queue.wake")
+        for dependency in (queue, wake):
+            dependency.start()
+            self.addCleanup(dependency.stop)
         (self.song / 'post').mkdir()
         (self.song / 'products').mkdir()
         self.video = self.song / 'products/bilibili-4k60.mp4'
@@ -38,6 +43,14 @@ class ReceiptVersionTests(unittest.TestCase):
         history = list((self.song / 'post/publish-history').glob('*.json'))
         self.assertEqual(len(history), 1)
         self.assertEqual(json.loads(history[0].read_text()), record)
+
+    def test_batch_wait_respects_an_extended_shared_cooldown(self):
+        with patch('post_bili.full_library.read_json', side_effect=[
+            {'cooldown_until': 175}, {'cooldown_until': 190}, {'cooldown_until': 190}
+        ]), patch('post_bili.full_library.time.time', side_effect=[100, 160, 190]), \
+                patch('post_bili.full_library.time.sleep') as sleep:
+            wait_for_posting_cooldown()
+        self.assertEqual(sleep.call_args_list, [call(60), call(30)])
 
     def test_receipt_is_invalid_after_same_path_file_changes(self):
         record = {'bvid': 'BV1234567890', 'video': str(self.video),
@@ -69,6 +82,9 @@ class ReceiptVersionTests(unittest.TestCase):
                 patch('post_bili.full_library.from_page', return_value={'video': str(self.video)}):
             self.assertTrue(reconcile_submission(self.song))
         self.assertEqual(current_receipt(self.song)['bvid'], 'BV0987654321')
+        event = json.loads((self.song / "rating/BV0987654321.json").read_text())
+        self.assertEqual(event["aid"], 2)
+        self.assertIn(event["start"], range(15, 46))
 
     def test_old_same_title_alone_is_not_recovered(self):
         write_json(self.song / 'post/bili_batch_pending', {
@@ -77,6 +93,7 @@ class ReceiptVersionTests(unittest.TestCase):
         old = json.dumps({'archive': {'aid': 1, 'ctime': 1000}, 'videos': [{}]})
         with patch('post_bili.full_library.read_platform', side_effect=[listing, old]):
             self.assertFalse(reconcile_submission(self.song))
+        self.assertFalse((self.song / "rating").exists())
         self.assertFalse((self.song / 'post/publish.json').exists())
 
     def test_same_title_created_before_this_attempt_is_not_recovered(self):
@@ -138,6 +155,19 @@ class ReceiptVersionTests(unittest.TestCase):
         self.assertEqual(progress['pending_songs'], ['first'])
         self.assertIn('first', progress['song_errors'])
         self.assertNotIn('second', progress['song_errors'])
+
+    def test_platform_cooldown_stops_later_songs(self):
+        from post_bili.upload import POSTING_RATE_LIMIT_EXIT
+        first, second = self.song / 'first', self.song / 'second'
+        progress = {}
+        with patch('post_bili.full_library.current_receipt', return_value=None), \
+             patch('post_bili.full_library.batch.upload'), \
+             patch('post_bili.full_library.submit_song',
+                   side_effect=subprocess.CalledProcessError(POSTING_RATE_LIMIT_EXIT, ['upload'])) as post:
+            self.assertFalse(upload_batch([first, second], progress, lambda: None))
+        post.assert_called_once_with(first, line='bda2')
+        self.assertEqual(progress['status'], 'cooldown')
+        self.assertEqual(progress['pending_songs'], ['first', 'second'])
 
     def test_reviewed_legacy_page_without_optional_activity_fields_still_loads(self):
         fields = {**DEFAULTS, 'video': 'new.mp4', 'cover': 'wide.jpg', 'cover43': 'four.jpg',

@@ -14,13 +14,15 @@ import numpy as np
 
 if __package__:
     from .local_cover_report import report
+    from .fibo_geometry import output_size
 else:
     from local_cover_report import report
+    from fibo_geometry import output_size
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "assets/cover-logo-templates/live-7-hd-768.png"
 CLEAN_VERSION = "live7-parts-v3"
-PROMPT_VERSION = "concert-oil-v2"
+PROMPT_VERSION = "concert-oil-v3-source-aspect"
 
 
 def concert_prompt(scene_note="", opaque_helmets=False):
@@ -117,6 +119,7 @@ def main():
     parser.add_argument("--preview-song", nargs=2, metavar=("CONCERT", "SONG"))
     parser.add_argument("--source-time", type=float, help="Reference time in the original broadcast, in seconds")
     parser.add_argument("--worker-config", type=Path, help="Run inference on a configured Mac worker")
+    parser.add_argument("--size-cap", help="输出尺寸上限 宽x高，例如 768x432，本机和副机都按它出图；不给就用各自的默认（本机 1024x576，副机 768x432）")
     parser.add_argument("--face-reference", type=Path, help="Exact same-frame face crop for identity conditioning")
     parser.add_argument("--reference-max-area", type=int, choices=[262144,524288,1048576],
                         help="Conditioning image pixel budget for multi-reference inference")
@@ -184,9 +187,12 @@ def main():
         inputs = [str(reference.resolve())]
         if args.face_reference:
             inputs.append(str(args.face_reference.resolve()))
+        cap = [int(v) for v in args.size_cap.lower().split('x')] if args.size_cap else None
+        width, height = (output_size(cleaned.shape[1] / cleaned.shape[0], max_width=cap[0], max_pixels=cap[0] * cap[1])
+                         if cap else output_size(cleaned.shape[1] / cleaned.shape[0]))
         command = ["/usr/bin/time", "-l", *generator, "--model", str(args.model),
                    "--base-model", "fibo2-edit-turbo", "--image-paths", *inputs,
-                   "--prompt", args.prompt or concert_prompt(args.scene_note, args.opaque_helmets), "--width", "1024", "--height", "576", "--steps", "4",
+                   "--prompt", args.prompt or concert_prompt(args.scene_note, args.opaque_helmets), "--width", str(width), "--height", str(height), "--steps", "4",
                    "--guidance", "1", "--seed", "42", "--metadata", "--output", str(output)]
         env = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false",
                    MLX_MAX_OPS_PER_BUFFER="4", MLX_MAX_MB_PER_BUFFER="16")
@@ -196,7 +202,7 @@ def main():
         if args.worker_config:
             from workflow.remote_fibo import run_inference
             run_inference(args.worker_config, command[command.index('--model'):], reference, output, log,
-                          reference_area=args.reference_max_area)
+                          reference_area=args.reference_max_area, size_cap=cap)
         else:
             with log.open("w") as stream:
                 subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)

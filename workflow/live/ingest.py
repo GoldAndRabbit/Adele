@@ -11,7 +11,7 @@ from .util import run
 
 def ffprobe(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                          "format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels",
+                          "format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels:stream_tags=language",
                           "-of", "json", str(path)], check=True, capture_output=True, text=True).stdout
     return json.loads(out)
 
@@ -27,6 +27,19 @@ def resolve_source(path):
     if not p.exists():
         raise SystemExit(f"找不到源文件 {p}")
     return p
+
+
+def extract_captions(c, src, subs, language=None):
+    if c.captions.exists() or not subs:
+        return
+    track = subs[0]
+    if language:
+        track = next((s for s in subs if s.get("tags", {}).get("language") == language), None)
+        if track is None:
+            raise ValueError(f"原片缺少指定字幕语言 {language}")
+    tmp = c.captions.with_suffix(".partial.srt")
+    run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", f"0:{track['index']}", tmp])
+    tmp.replace(c.captions)
 
 
 def stage_ingest(c, a):
@@ -49,8 +62,7 @@ def stage_ingest(c, a):
     if info["audio_rate"] and info["audio_rate"] < 48000:
         print(f"  注意：源音频只有 {info['audio_rate']}Hz，成品 FLAC 48k/24bit 是重采样")
 
-    if subs and not c.captions.exists():
-        run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", f"0:{subs[0]['index']}", c.captions])
+    extract_captions(c, src, subs, info.get("caption_language"))
     if not c.audio.exists():
         tmp = c.audio.with_suffix(".partial.flac")
         run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", f"0:{au['index']}", "-vn",

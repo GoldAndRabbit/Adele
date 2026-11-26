@@ -24,6 +24,12 @@ class IntroGenerationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 generate_intro('Source facts only')
 
+    def test_supplement_does_not_repeat_a_clause_already_present_in_a_longer_sentence(self):
+        part = '歌曲以一场即将举行的婚礼为背景，描绘了新娘的觉醒。'
+        gen = {'intro_song': part[:-1] + '并呈现她的决心。\n\n' + part}
+        unique_intro(gen)
+        self.assertEqual(gen['intro_song'].count('歌曲以一场即将举行的婚礼为背景'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

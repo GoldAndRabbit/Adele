@@ -16,6 +16,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+from workflow.render_space import RESERVE, ensure_space, output_budget
 from workflow import dual_render
 from workflow.delivery_bundle import elapsed_seconds, write_bundle
 from workflow.dual_platform import encode_job
@@ -43,9 +44,11 @@ def worker(folder, source):
     CACHE.mkdir(parents=True, exist_ok=True)
     if CACHE.stat().st_dev != Path('/System/Volumes/Data').stat().st_dev:
         raise RuntimeError('插帧缓存必须在本机内置盘')
-    if shutil.disk_usage(CACHE).free < 12 * 1024**3:
-        raise RuntimeError('内置盘可用空间低于 12 GiB')
     with locked(CACHE/'separator.lock', blocking=True), tempfile.TemporaryDirectory(dir=CACHE, prefix='interpolate-') as cache:
+        same_disk = folder.stat().st_dev == CACHE.stat().st_dev
+        ensure_space(CACHE, RESERVE + (output_budget(policy) if same_disk else 0), certificate['source_sha256'])
+        if not same_disk and shutil.disk_usage(folder).free < output_budget(policy):
+            raise RuntimeError('成品盘可用空间不足')
         encode_job(policy, source, folder, Path(cache), folder)
     manifest = read_json(folder / 'products.json')
     for row in manifest['items']:
@@ -73,33 +76,12 @@ class Remote:
         self.command('test', '-x', f'{REMOTE}/venv/bin/python')
         self.sync(str(ROOT / 'workflow') + '/', f'{self.host}:{self.repo}/workflow/',
                   '--exclude=__pycache__', '--include=*/', '--include=*.py', '--include=*.m',
-                  '--include=portrait_style.json', '--exclude=*')
+                  '--include=portrait_style.json', '--include=glossary.json', '--exclude=*')
         self.command('mkdir', '-p', self.repo + '/assets')
         self.sync(ROOT / 'assets/adele-logo.png', f'{self.host}:{self.repo}/assets/')
         self.sync(ROOT / 'delivery_defaults.json', f'{self.host}:{self.repo}/')
 
     def render(self, folder, source, digest, log):
-        # Verified sources retain their download mtime after rsync. That mtime
-        # is not cache recency: count-only eviction repeatedly deleted an older
-        # concert being alternated with a newer one. Evict only under pressure.
-        cleanup = """from pathlib import Path
-import re,sys,shutil
-folder=Path.home()/'Library/Caches/adele/render-worker/sources'
-files=sorted((p for p in folder.iterdir() if re.fullmatch(r'[0-9a-f]{64}',p.name)),key=lambda p:p.stat().st_mtime,reverse=True)
-keep={sys.argv[1]}
-total=sum(p.stat().st_size for p in files)
-freed=0
-for p in reversed(files):
-    if total<=48*1024**3 and shutil.disk_usage(folder).free>=24*1024**3:
-        break
-    if p.name not in keep:
-        size=p.stat().st_size
-        p.unlink()
-        total-=size
-        freed+=size
-print('副机清理可重建源缓存',round(freed/1024**3,2),'GiB')
-"""
-        self.command('python3', '-c', cleanup, digest, stdout=log, stderr=subprocess.STDOUT)
         target = f'{REMOTE}/sources/{digest}'
         if target not in self.sources:
             probe = subprocess.run([*self.ssh, self.host, shlex.join(['test','-f',target])])
@@ -107,6 +89,11 @@ print('副机清理可重建源缓存',round(freed/1024**3,2),'GiB')
                 raise RuntimeError(f'副机连接失败，SSH 状态 {probe.returncode}')
             existing = (self.command('shasum','-a','256',target,capture_output=True,text=True)
                         .stdout.split()[0] if probe.returncode == 0 else None)
+            required = RESERVE + output_budget(read_json(folder / 'policy.json'))
+            if existing != digest:
+                required += source.stat().st_size
+            self.command('python3', self.repo + '/workflow/render_space.py', required, digest,
+                         stdout=log, stderr=subprocess.STDOUT)
             if existing != digest:
                 print('同步已确认的源视频',source,'至',self.host,file=log,flush=True)
                 partial = target + '.' + self.repo.rsplit('/',1)[-1] + '.partial'

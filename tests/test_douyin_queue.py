@@ -21,6 +21,11 @@ class PublicationMatchTests(unittest.TestCase):
     def test_other_performance_is_not_confirmation_or_error(self):
         self.assertFalse(match_work(["01:00\nLorde Ribs 蹦迪现场#lorde"], self.plan))
 
+    def test_hash_number_inside_song_title_is_not_removed_as_a_tag(self):
+        plan = dict(title='BZRP Music Sessions #53 狼姐 夏奇拉',
+                    track='BZRP Music Sessions #53', duration=317.5)
+        self.assertTrue(match_work(['05:17\nBZRP Music Sessions #53 狼姐 夏奇拉 #Shakira'], plan))
+
 
 class QueueRetryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

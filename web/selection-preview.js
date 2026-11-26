@@ -7,6 +7,7 @@
   const retry = document.querySelector("#preview-retry");
   let timer;
   let closed = false;
+  let disposeCaptions;
   async function prepare(start = false) {
     retry.hidden = true;
     try {
@@ -18,9 +19,11 @@
       title.textContent = `${data.artist} · ${data.title}`;
       document.title = `${data.title} · 本地预览`;
       if (data.status === "ready") {
-        status.textContent = "本地预览已就绪，点击播放。";
+        status.textContent = data.mode === "refined" ? "精校字幕预览已就绪，点击播放。" : "本地预览已就绪，点击播放。";
         video.hidden = false;
         video.src = data.media_url;
+        disposeCaptions?.();
+        disposeCaptions = selectionCaptions(video.parentElement, video, data, message => { status.textContent = message; });
         video.addEventListener("error", () => { status.textContent = "视频加载失败，请刷新页面重试。"; }, {once:true});
       } else if (data.status === "building") {
         status.textContent = "正在准备兼容浏览器的预览，首次打开需要稍等…";
@@ -35,6 +38,6 @@
     }
   }
   retry.addEventListener("click", () => prepare(true));
-  window.addEventListener("pagehide", () => { closed = true; clearTimeout(timer); video.pause(); video.removeAttribute("src"); video.load(); });
+  window.addEventListener("pagehide", () => { closed = true; clearTimeout(timer); disposeCaptions?.(); video.pause(); video.removeAttribute("src"); video.load(); });
   prepare(true);
 })();

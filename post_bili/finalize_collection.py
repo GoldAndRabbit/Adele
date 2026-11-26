@@ -2,8 +2,10 @@
 import argparse
 import fcntl
 import json
+import os
 import sys
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,11 +35,7 @@ def section_state(section_id):
 def grouped_season(season_id):
     row = next(r for r in json.loads(season("list", "--json")) if r["season"]["id"] == season_id)
     if row["season"]["no_section"]:
-        season_edit("edit", {
-            "season": {**row["season"], "no_section": 0},
-            "sorts": [{"id": section["id"], "sort": i}
-                      for i, section in enumerate(row["sections"]["sections"], 1)],
-        })
+        season_edit("section/switch", {"season_id": season_id, "no_section": 0})
         row = next(r for r in json.loads(season("list", "--json")) if r["season"]["id"] == season_id)
         if row["season"]["no_section"]:
             raise ValueError("B站尚未启用合集分组，稍后自动重试")
@@ -66,9 +64,17 @@ def finalize(plan_path, slug, season_id):
         result = response.json()
         aid = receipt.get("aid")
         if result.get("code") in (-404, 62002):
-            private = json.loads(subprocess.check_output(
-                [ROOT / "bin/biliup", "-u", ROOT / "post_bili/cookies.json",
-                 "show", receipt["bvid"]], cwd=ROOT, timeout=60, stderr=subprocess.PIPE))
+            for attempt in range(4):
+                try:
+                    private = json.loads(subprocess.check_output(
+                        [ROOT / "bin/biliup", "-u", ROOT / "post_bili/cookies.json",
+                         "show", receipt["bvid"]], cwd=ROOT, timeout=60, stderr=subprocess.PIPE,
+                        env={**os.environ, "RUST_LOG": "error"}))
+                    break
+                except subprocess.CalledProcessError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(5)
             if (aid and private["archive"]["aid"] != aid) or len(private["videos"]) != 1:
                 raise ValueError(f"{song['name']} 稿件信息不匹配")
             archive = private["archive"]

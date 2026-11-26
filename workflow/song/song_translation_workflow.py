@@ -41,7 +41,7 @@ MAX_ZH = 18              # 中文 v2 每行最多字数（字幕可读）
 GARBAGE_KEEP = 68        # 歌词行识别文字和歌词读音相似度（partial）≥ 这个：唱走样了，不当幻听（实测走样 70~100，幻听 44~60）
 NOTE_MAX = 28
 
-INTERJ = re.compile(r"^(?:\W*\b(?:oh+|ooh+|o+|yeah|yeh|ah+|a+|uh+|huh|eh+|ey|ay+|aye|woah|whoa|hey|na|la|mm+|hmm|ha|woo|oe|ole)\b\W*)+$", re.I)
+from workflow.translate_ass import ONLY_INTERJ as INTERJ, strip_interjections, is_interjection_line
 END = re.compile(r"[.!?…。？！]$")
 
 COMMON = """通用要求：
@@ -49,7 +49,7 @@ COMMON = """通用要求：
 - 称呼女性不用「妞」；结巴式重复的名字按中文译名的第一个字重复（Sha-Sha-Shakira→夏-夏-夏奇拉，La-La-Latinas→拉拉拉丁女孩）
 - 俚语、黑话、双关、比喻：按「难点表」译出它在这首歌里的所指，不保留字面意象（gato 指人时不是「猫」）
 - 句中的语气词（oh / yeah / ah / uh / hey）不要译成「哦 / 耶 / 啊」，直接省略；纯语气词的行输出空字符串
-- 「讲话」类型的行是歌手对观众说的话，用自然口语，不写成歌词腔
+- 「讲话」类型的行是歌手对观众说的话，用自然口语，不写成歌词腔。作为口头填充词的 you know 不译，表达实际含义时照译
 - 「现场即兴」类型是现场改的词或临时加的内容（不在原版歌词里），照听到的意思翻
 - 「已定译法」里的句子照抄（用户亲自定稿的），其它句子的语气和它保持一致
 - 「本首风格要求」必须遵守（例：自称一律用「姐」）
@@ -207,7 +207,7 @@ def load_units(out_dir):
                 continue
             r = info.get((e.start, orig), {})
             typ = "讲话" if sp else ("现场即兴" if r.get("verdict") == "live" else "歌词")
-            if INTERJ.match(orig):
+            if not sp and is_interjection_line(orig):
                 typ = "语气词"
             units.append({"start": e.start, "end": e.end, "orig": orig, "type": typ, "heard": r.get("qwen", ""),
                           "anchor": bool(r.get("anchor")), "verdict": r.get("verdict", "")})
@@ -490,7 +490,11 @@ def finalize(d, units):
     fixed = json.loads(fixed_file.read_text()) if fixed_file.exists() else {}
     fx = {_norm(k): v for k, v in fixed.items()}
     for u in units:
+        # Cached/manual imports may carry an old "歌词" type. The source text
+        # is authoritative for pure vocalizations at every final export.
         u["locked"] = _norm(u["orig"]) in fx
+        if not u['locked'] and u.get('type') != '讲话' and is_interjection_line(u['orig']):
+            u['type'] = '语气词'
         if u["locked"]:
             u["v2_final"] = fx[_norm(u["orig"])]
         else:
@@ -502,27 +506,52 @@ def finalize(d, units):
             if k not in u:
                 continue
             z = u[k]
-            if u["type"] == "语气词":
+            if u["type"] == "语气词" and not u['locked']:
                 z = ""
+            elif not u['locked'] and u['type'] != '讲话':
+                z = strip_interjections(u['orig'], z)
             z = no_dash(z)
             z = re.sub(r"[。.]$", "", z.strip())
             u[k] = z
     return units
 
 
-def build_outputs(d, out_dir):
+def cleanup_interjection_units(d, units):
+    """Repair only this rule on historical finals; preserve other wording."""
+    from workflow.live.paths import read_json
+    fixed = {_norm(k) for k in (read_json(d / 'zh_fixed.json', {}) or {})}
+    for u in units:
+        if u.get('locked') or _norm(u.get('orig')) in fixed or u.get('type') == '讲话':
+            continue
+        pure = is_interjection_line(u.get('orig') or '')
+        if pure:
+            u['type'] = '语气词'
+        for key in ['v1', 'v2_final', 'v3_final']:
+            if isinstance(u.get(key), str):
+                u[key] = '' if pure else strip_interjections(u.get('orig') or '', u[key])
+    return units
+
+
+def build_outputs(d, out_dir, *, interjections_only=False):
     import pysubs2
-    from translate_ass import CJK_FONT, build_ass
+    from translate_ass import CJK_FONT, build_ass, no_period
     from workflow.subtitle_spelling import display_english
+    from workflow.subtitle_presentation import style_ass, trim_caption_punctuation
+    trim_trailing = trim_caption_punctuation(d)
     tdir = out_dir / "translation"
     res = json.loads((tdir / "result.json").read_text())
-    from .title_translation import apply as apply_title
-    apply_title(d, res)
-    units = finalize(d, res["units"])
-    notes = {int(k): v for k, v in res["notes"].items()}
+    if interjections_only:
+        units = cleanup_interjection_units(d, res['units'])
+        saved_notes = res.get('final_notes') if isinstance(res.get('final_notes'), dict) else res.get('notes', {})
+        notes = {int(k): v for k, v in saved_notes.items()}
+    else:
+        from .title_translation import apply as apply_title
+        apply_title(d, res)
+        units = finalize(d, res["units"])
+        notes = {int(k): v for k, v in res["notes"].items()}
     # 你在审核页改 / 加 / 删的注释：歌曲目录 zh_notes.json，{原文: 注释}，空字符串 = 删掉；按原文找第一次出现的那一行
     nf = d / "zh_notes.json"
-    for orig, v in (json.loads(nf.read_text()) if nf.exists() else {}).items():
+    for orig, v in (json.loads(nf.read_text()) if nf.exists() and not interjections_only else {}).items():
         idx = next((u["i"] for u in units if _norm(u["orig"]) == _norm(orig)), None)
         if idx is None:
             continue
@@ -533,7 +562,8 @@ def build_outputs(d, out_dir):
             notes[idx] = v
     res["final_notes"] = {str(k): v for k, v in notes.items()}
     res["units"] = units
-    (tdir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
+    from workflow.live.paths import write_json
+    write_json(tdir / 'result.json', res)
     lyr = [u for u in units if u["type"] != "讲话" and not u.get("dropped")]
     sp = [u for u in units if u["type"] == "讲话" and not u.get("dropped")]
     vers = [("v1", "v1", "lyrics.ass"), ("v2", "v2_final", "lyrics_literal.ass")]
@@ -549,7 +579,9 @@ def build_outputs(d, out_dir):
         sty.primarycolor = pysubs2.Color(255, 214, 102)
         ass.styles["Speech"] = sty
         for u in sp:
-            text = display_english(u["orig"]) + (r" \N" + u[key] if u[key] and u[key] != u["orig"] else "")
+            original = no_period(display_english(u["orig"]))
+            translated = no_period(u[key] or "")
+            text = original + (r" \N" + translated if translated and translated != original else "")
             ass.events.append(pysubs2.SSAEvent(start=u["start"], end=u["end"], text=text, style="Speech"))
         # 顶部注释「原词：解释」：浅绿色半透明小字、没有描边和底色、顶住画面上边缘居中；跟着对应那句，至少 4 s
         note = ass.styles["Default"].copy()
@@ -565,7 +597,10 @@ def build_outputs(d, out_dir):
             u = units[i]
             ass.events.append(pysubs2.SSAEvent(start=u["start"], end=max(u["end"], u["start"] + 4000), text=text, style="Note"))
         ass.events.sort(key=lambda e: e.start)
-        ass.save(str(out_dir / fname))
+        style_ass(ass, trim_trailing=trim_trailing)
+        pending = out_dir / (fname + '.pending.ass')
+        ass.save(str(pending))
+        pending.replace(out_dir / fname)
     from workflow.lyrics_library import archive_translation
     archive_translation(d, res)
 

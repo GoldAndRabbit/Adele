@@ -89,7 +89,12 @@ def extractor_options(url):
 def cli_args(url, *, proxy=None, browser=None, cookie_file=None):
     """Build session arguments once; reuse them for media, retries and metadata."""
     args = []
-    for extractor, settings in extractor_options(url).items():
+    extractors = extractor_options(url)
+    if extractors and browser is None and not cookie_file:
+        browser = "chrome:Default"
+    if extractors or browser or cookie_file:
+        args.extend(["--downloader", "native"])
+    for extractor, settings in extractors.items():
         spec = ";".join(f"{key}={','.join(values)}" for key, values in settings.items())
         args.extend(["--extractor-args", f"{extractor}:{spec}"])
     if proxy is not None:  # Empty string explicitly selects a direct connection.

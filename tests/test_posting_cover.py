@@ -31,9 +31,9 @@ class PostingCoverTest(unittest.TestCase):
                     variants.append(dict(master=master, platform=platform+'-ai', ratio=ratio, file=path.name))
             write_json(ai / 'variants.json', variants)
             chosen = active_cover_set(song)
-            self.assertEqual(len(chosen), 4)
+            self.assertEqual(len(chosen), 2)
             for (platform, ratio), source in chosen.items():
-                self.assertTrue(source.name.startswith('current-'))
+                self.assertTrue(source.name.startswith('next-'))
                 label = platform.split('-')[0]
                 target = Path(cover_path(song, source, label, ratio))
                 self.assertEqual(target.name, f'{label}_ai_{ratio}_2611101623.jpg')
@@ -42,7 +42,7 @@ class PostingCoverTest(unittest.TestCase):
             page = generate(song, args)
             normal = Path(page['封面16:9'])
             self.assertTrue(normal.samefile(chosen['bili-ai', '16x9']))
-            args.cover = ai / 'next-bili-16x9.jpg'
+            args.cover = ai / 'current-bili-16x9.jpg'
             other = Path(generate(song, args)['封面16:9'])
             self.assertTrue(other.samefile(args.cover))
             self.assertEqual(normal.name, other.name)

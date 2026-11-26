@@ -82,4 +82,6 @@ YouTube 下载会话统一由 `workflow/youtube_download.py` 提供 PO Token、�
 
 审稿页位于 http://127.0.0.1:8160 。制作完成仅同步投稿资料，不自动上传。B站发布工具见 [post_bili/README.md](post_bili/README.md)，显式授权后才提交；已有回执不重复投稿。
 
+原创歌曲工作台见 [music_gen/README.md](music_gen/README.md)，它不参与标准成品调度。
+
 独立歌词气泡预览模块见 [lyrics_rolling_video/README.md](lyrics_rolling_video/README.md)，它不参与标准成品调度。

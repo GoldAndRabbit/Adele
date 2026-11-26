@@ -120,23 +120,47 @@ def build_ass(subs, zh, title, title_duration, style="bzrp", title_zh=None, spee
     return build_ass_modern(subs, zh, title, title_duration, title_zh)
 
 
-INTERJ_SRC = re.compile(r"\b(oh+|ooh+|yeah|ah+|uh+|woah|whoa|hey|na|la)\b", re.I)
-INTERJ_ZH = re.compile(r"(^|[\s，,。.!！?？、…~～])(哦|噢|喔|耶|呃|啊|呀|哟|哇|嘿)+(?=$|[\s，,。.!！?？、…~～])")
+INTERJ_SRC = re.compile(r"\b(o+h+|yeah|yeh|yah|a+h+|u+h+|um+|ugh|huh|m{2,}|hm+|m+h+m*|ow|woah|whoa|hey|na|la)\b|\bio\b(?:\W+\bio\b)+", re.I)
+INTERJ_ZH = re.compile(r"(^|[\s，,。.!！?？、…~～（(♪])(?!$)[哦噢喔耶呃啊呀哟哇嘿呜唔嗯哼咿嗷啦呐]+(?:[-‐‑–—][哦噢喔耶呃啊呀哟哇嘿呜唔嗯哼咿嗷啦呐]+)*(?=$|[\s，,。.!！?？、…~～）)♪])")
 
 
-ONLY_INTERJ = re.compile(r"^(?:\W*\b(?:oh+|ooh+|o+|yeah|yeh|ah+|a+|uh+|huh|eh+|ey|ay+|aye|woah|whoa|hey|na|la|mm+|hmm|ha|woo|oe|ole)\b\W*)+$", re.I)
+ONLY_INTERJ = re.compile(r"^(?:\W*\b(?:(?:o+h+|a+h+|u+h+)(?:[-‐‑–—]h+)*|o+|yeah|yeh|yah|a+|um+|ugh|huh|eh+|ey|ay+|aye|woah|whoa|hey|na|la|mm+|hm+|m+h+m*|ha|woo+|oe|ole)\b\W*)+$", re.I)
+
+
+def is_interjection_line(src):
+    if ONLY_INTERJ.fullmatch(src.strip()):
+        return True
+    # Repeated "ra-ra" is a vocable; a lone Ra/name remains meaningful text.
+    words = re.findall(r"[^\W\d_]+", src.casefold())
+    return (sum(w in {'ra', 'rah'} for w in words) >= 2
+            and all(w in {'ra', 'rah'} or ONLY_INTERJ.fullmatch(w) for w in words))
 
 
 def strip_interjections(src, zh):
     """原文有语气词时，把译文里对应的“哦/耶/啊…”去掉（包括去掉后多余的标点）。
     原文整行都是语气词（uh-uh-uh-uh、Oh-eh-oh-eh）：中文留空（模型偶尔会译成「嗯-嗯-嗯-嗯」）。"""
-    if ONLY_INTERJ.match(src.strip()):
+    if is_interjection_line(src):
         return ""
-    if not zh or not INTERJ_SRC.search(src):
+    if not zh:
         return zh
-    out = INTERJ_ZH.sub(r"\1", zh)
+    # A quoted greeting is meaningful dialogue, not a sung filler to erase.
+    if re.search(r'\b(?:say|said|says|saying|like)\b', src, re.I) and re.search(r'["“”«»]', src):
+        return zh
+    out = INTERJ_ZH.sub(r"\1", zh) if INTERJ_SRC.search(src) else zh
+    # Leading discourse "well" is not a sung hum. Remove only an added
+    # Chinese hum here; retain real meanings such as 好吧/那/很好 and speech.
+    if re.match(r'^\W*well\b', src, re.I):
+        out = re.sub(r'^(?:嗯|呃)[，,\s]+', '', out)
+    if out == zh:
+        return zh
+    # Removing a filler must also remove its separators, including inside
+    # parentheses, without rewriting punctuation on unrelated translations.
+    out = re.sub(r'[（(][\s，,。.!！?？、…~～]*[）)]', '', out)
+    out = re.sub(r'([（(])[\s，,。.!！?？、…~～]+', r'\1', out)
+    out = re.sub(r'[\s，,、]+([）)])', r'\1', out)
+    out = re.sub(r'([。.!！?？…])[，,、]+', r'\1', out)
     out = re.sub(r"[，,、\s]+$", "", out)
-    out = re.sub(r"^[，,、\s]+", "", out)
+    out = re.sub(r"^[，,。.!！?？、…~～\s]+", "", out)
     out = re.sub(r"([，,、])\s*[，,、]+", r"\1", out)
     return out.strip()
 

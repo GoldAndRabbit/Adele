@@ -1,5 +1,7 @@
 """Compose solid-color portrait and landscape covers around a performance keyframe."""
 import io
+import json
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -12,7 +14,7 @@ from pathlib import Path
 from workflow.song.title_translation import header_translation
 from workflow.portrait_title import HEART, draw_heart_title
 from workflow.portrait_header import ARTIST as COVER_ENGLISH, CHINESE as COVER_CHINESE, STYLE
-from workflow.artist_credit import artist_credit
+from workflow.artist_credit import artist_credit, resolved_chinese_artist
 from workflow.live.paths import POSTS
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -89,6 +91,8 @@ def header_labels(concert, item):
         if en == info.get("artist"):
             zh = info.get("artist_zh") or ""
         zh = settings.get("artist_translations", {}).get(en, zh)
+    if en not in settings.get('original_artist_names', []):
+        zh = resolved_chinese_artist(directory, en, item.get('artist') or info.get('artist'), zh)
     event = event_label(concert, item)
     album = event.startswith("《") and event.endswith("》")
     # Some artists officially retain their original stage name in Chinese copy.
@@ -140,6 +144,20 @@ def supplement_moments(concert, item, begin, end, chosen, ranked, target):
     return moments
 
 
+@lru_cache(maxsize=32)
+def cover_color_filters(source, modified):
+    from workflow.original_master import hdr_to_sdr_filters
+    probe = Path(cover_ffmpeg()).with_name("ffprobe")
+    raw = subprocess.check_output([str(probe), "-v", "error", "-select_streams", "v:0",
+                                   "-show_entries", "stream=color_transfer,color_space,color_primaries",
+                                   "-of", "json", str(source)])
+    return hdr_to_sdr_filters(json.loads(raw)["streams"][0])
+
+
+def cover_frame_filter(source, scale):
+    return ",".join([*cover_color_filters(str(source), Path(source).stat().st_mtime_ns), scale])
+
+
 def original_frame(concert, item, at):
     source = original_source(concert, item)
     selection = read_json(concert.dir / "vertical_source.json", {}).get("songs", {}).get(item["name"])
@@ -148,7 +166,7 @@ def original_frame(concert, item, at):
         source = prepare(concert, item)
         at -= selection["slice"][0]
     raw = subprocess.check_output([cover_ffmpeg(), "-v", "error", "-ss", str(max(0, at)), "-i", str(source),
-                                   "-frames:v", "1", "-vf", "scale=1080:-2", "-f", "image2pipe", "-c:v", "png", "-"], timeout=60)
+                                   "-frames:v", "1", "-vf", cover_frame_filter(source, "scale=1080:-2"), "-f", "image2pipe", "-c:v", "png", "-"], timeout=60)
     return Image.open(io.BytesIO(raw)).convert("RGB")
 
 

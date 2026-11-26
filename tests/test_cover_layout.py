@@ -1,4 +1,7 @@
 import unittest
+import json
+import math
+import numpy as np
 from unittest.mock import patch
 
 from PIL import Image
@@ -50,11 +53,13 @@ class CoverLayoutTests(unittest.TestCase):
             spec = {"eye_review": {"reference": {"reason": "Opaque sunglasses",
                                                  "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}}}
             check_for_blink(image, spec, "reference")
-            with self.assertRaises(ValueError):
+            with patch("builtins.print") as flag:
                 check_for_blink(image, spec, "master")
+                flag.assert_called_once()
             image.write_bytes(b"new frame")
-            with self.assertRaises(ValueError):
+            with patch("builtins.print") as flag:
                 check_for_blink(image, spec, "reference")
+                flag.assert_called_once()
 
     def test_badge_stays_top_left_even_when_a_face_overlaps(self):
         args = cover.build_parser().parse_args(["--name", "test", "--title", "Royals",
@@ -86,7 +91,7 @@ class CoverLayoutTests(unittest.TestCase):
         self.assertEqual(cover.cover_subtitle("埃米纳姆 Eminem · 中英字幕", "埃米纳姆"),
                          "埃米纳姆 Eminem·中英字幕")
 
-    def test_compact_ai_titles_fit_each_canvas_and_dominate_credits(self):
+    def test_compact_ai_titles_and_independent_credits_fit_each_canvas(self):
         for width, height in ((1920, 1080), (1440, 1080), (1080, 1440)):
             for title in ("One", "Drunk in Love", "Beautiful / Brave", "Follow Your Arrow", "m.A.A.d city / Radioactive", "Try / Just Give Me a Reason"):
                 with self.subTest(title=title, width=width):
@@ -103,8 +108,77 @@ class CoverLayoutTests(unittest.TestCase):
                         self.assertGreater(baseline + top, last_bottom)
                         last_bottom = baseline + bottom
                         heights.append(bottom - top)
-                    self.assertLessEqual(heights[-1], max(heights[:-1]) * .65)
+                    self.assertEqual(layout[-1][1].size, cover.cover_credit_font_size(width, height))
                     self.assertEqual(last_bottom, round(height * (.83 if width < height else .80)))
+
+    def test_subtitle_size_does_not_depend_on_title_length(self):
+        for size, expected in [((1920, 1080), 110), ((1440, 1080), 82), ((1080, 1440), 110)]:
+            sizes = [cover.compact_credit_layout(t, "Lorde 现场", "cjk", *size)[-1][1].size
+                     for t in ("One", "The Angel (North London Forever)", "Estoy Aquí / ¿Dónde Estás Corazón?")]
+            self.assertEqual(sizes, [expected]*3)
+
+    def test_single_line_repair_fits_title_without_changing_credit_font(self):
+        for size in [(1440,1080),(1080,1440)]:
+            normal=cover.compact_credit_layout('Sing for the Moment','Eminem 现场','cjk',*size)
+            fixed=cover.compact_credit_layout('Sing for the Moment','Eminem 现场','cjk',*size,single_line_title=True)
+            self.assertEqual([x[0] for x in fixed],['Sing for the Moment','Eminem 现场'])
+            self.assertEqual(fixed[-1][1].size,normal[-1][1].size)
+            self.assertLessEqual(cover.ink_width(fixed[0][0],fixed[0][1]),size[0]*.90)
+            self.assertLessEqual(max(x[2]+x[1].getbbox(x[0],anchor='ms')[3] for x in fixed),size[1]*.85)
+
+    def test_multiline_does_not_move_without_occlusion(self):
+        report = {}
+        layout = cover.compact_credit_layout("The Angel (North London Forever)",
+                    "阿森纳队歌 Louis Dunford", "cjk", 1920, 1080, review=report)
+        self.assertEqual(len(layout), 3)
+        self.assertEqual(report['offset_px'], 0)
+        self.assertEqual(report['reason'], 'default')
+
+    def test_detector_coordinates_produce_json_safe_review_metadata(self):
+        report = {}
+        cover.compact_credit_layout('The Angel (North London Forever)', 'Louis Dunford',
+            'cjk', 1920, 1080, faces=np.array([[900, 400, 100, 200]], dtype=np.float64),
+            requested_offset=40, review=report)
+        self.assertEqual(json.loads(json.dumps(report)), report)
+
+    def test_multiline_moves_only_when_it_improves_protected_area(self):
+        face = cover.font('sub', 70)
+        placement = [('Lorde', face, 400, .035, 0)]
+        top = 400+face.getbbox('Lorde', anchor='ms')[1]-13
+        protected = [(950, top-2, 20, 14)]
+        reports = []
+        for lines in (1, 2):
+            report = {}
+            cover.position_credit_block(placement, 1920, 1080, lines,
+                                         protected_boxes=protected, review=report)
+            reports.append(report)
+        self.assertGreater(reports[0]['offset_px'], 0)
+        self.assertEqual(reports[0]['protected_overlap'], 0)
+        self.assertGreater(reports[1]['offset_px'], 0)
+        self.assertEqual(reports[1]['protected_overlap'], 0)
+
+    def test_reviewed_shift_cannot_worsen_occlusion(self):
+        face = cover.font('sub', 70)
+        placement = [('Lorde', face, 400, .035, 0)]
+        bottom = 400+face.getbbox('Lorde', anchor='ms')[3]+13
+        report = {}
+        cover.position_credit_block(placement, 1920, 1080, 2,
+                    protected_boxes=[(950, bottom+2, 20, 40)], requested_offset=40, review=report)
+        self.assertEqual(report['offset_px'], 0)
+        self.assertEqual(report['reason'], 'offset_would_worsen_occlusion')
+
+    def test_reviewed_shift_respects_platform_safe_area_and_is_bounded(self):
+        for size in ((1920, 1080), (1440, 1080), (1080, 1440)):
+            report = {}
+            layout = cover.compact_credit_layout('The Angel (North London Forever)',
+                'Louis Dunford', 'cjk', *size, requested_offset=10000, review=report)
+            self.assertLessEqual(report['offset_px'], round(40*size[1]/1080))
+            for text, face, baseline, stroke, _ in layout:
+                pad = math.ceil(max(2, int(face.size*stroke))*6.1)
+                self.assertLessEqual(baseline+face.getbbox(text, anchor='ms')[3]+pad,
+                                     round(size[1]*.85))
+            with self.assertRaises(ValueError):
+                cover.compact_credit_layout('One', 'Lorde', 'cjk', *size, requested_offset=-20)
 
     def test_long_medley_lead_keeps_its_own_width(self):
         title = "Does Anybody Really Know What Time It Is?"

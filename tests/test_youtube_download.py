@@ -15,6 +15,15 @@ class YoutubeDownloadTests(unittest.TestCase):
         self.assertIn("youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416", args)
         self.assertEqual(args[-4:], ["--proxy", "http://127.0.0.1:7890", "--cookies-from-browser", "chrome"])
 
+    def test_default_youtube_session_and_cookie_override(self):
+        with patch.object(yt, "ensure_provider"):
+            args = yt.cli_args("https://www.youtube.com/watch?v=LJC7mgjp5FQ")
+            explicit = yt.cli_args("https://youtu.be/test", cookie_file="selected.cookies")
+        self.assertEqual(args[args.index("--downloader") + 1], "native")
+        self.assertEqual(args[args.index("--cookies-from-browser") + 1], "chrome:Default")
+        self.assertNotIn("--cookies-from-browser", explicit)
+        self.assertIn("selected.cookies", explicit)
+
     def test_other_hosts_do_not_depend_on_provider(self):
         with patch.object(yt, "ensure_provider") as check:
             self.assertEqual(yt.cli_args("https://www.bilibili.com/video/example"), [])
