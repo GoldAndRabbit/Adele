@@ -158,7 +158,8 @@ class Cache:
 
 def ask(prompt, user, label):
     import llm
-    os.environ["TRANSLATE_MODEL"] = MODEL
+    if os.environ.get("LLM_PROVIDER", "deepseek") == "deepseek":
+        os.environ["TRANSLATE_MODEL"] = MODEL
     return llm.chat_json(prompt, user, label=label, effort=EFFORT, temperature=TEMPERATURE)
 
 
@@ -199,7 +200,7 @@ def load_units(out_dir):
     units = []
     for f, sp in (("lyrics.srt", False), ("speech.srt", True)):
         p = out_dir / f
-        if not p.exists():
+        if not p.is_file() or not p.stat().st_size:
             continue
         for e in pysubs2.load(str(p)).events:
             orig = re.sub(r"\s+", " ", e.plaintext).strip()
@@ -593,7 +594,11 @@ def build_outputs(d, out_dir, *, interjections_only=False):
         note.alignment = pysubs2.Alignment.TOP_CENTER
         note.marginv = 2                                           # 顶住画面上边缘
         ass.styles["Note"] = note
+        # 过滤触发 B 站合规红线的顶部解释性注释（如俚语直白标注涉毒/违禁词），避免注释烧进画面导致拒审
+        _NOTE_BANNED = ("可卡因", "海洛因", "冰毒", "大麻", "摇头丸", "氯胺酮", "芬太尼", "鸦片", "吸毒", "嗑药", "毒品", "自杀", "割腕")
         for i, text in sorted(notes.items()):
+            if any(w in str(text or "") for w in _NOTE_BANNED):
+                continue
             u = units[i]
             ass.events.append(pysubs2.SSAEvent(start=u["start"], end=max(u["end"], u["start"] + 4000), text=text, style="Note"))
         ass.events.sort(key=lambda e: e.start)

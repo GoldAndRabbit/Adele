@@ -47,6 +47,17 @@ class StreamDeliveryTests(unittest.TestCase):
                 dual_platform.finish_outputs(Path(tmp), {'slice': [0, 5],
                     'delivery_platforms': ['bilibili']}, {}, [('bilibili', Path(tmp)/'video.pending.mp4')])
 
+    def test_frozen_bilibili_product_is_rejected_before_delivery(self):
+        info = {'streams': [{'codec_type': 'video'}, {'codec_type': 'audio'}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dual_platform, 'probe', return_value=info), \
+                patch('workflow.content_check.require_job'), patch('workflow.media.check_hires'), \
+                patch('workflow.media.check_no_letterbox'), \
+                patch('workflow.media.check_no_freeze', side_effect=ValueError('4K 成品画面卡住')) as freeze:
+            with self.assertRaisesRegex(ValueError, '画面卡住'):
+                dual_platform.finish_outputs(Path(tmp), {'slice': [7, 12], 'delivery_platforms': ['bilibili']}, {},
+                                             [('bilibili', Path(tmp)/'video.pending.mp4')], False, source=Path('/src.mkv'))
+            freeze.assert_called_once_with(Path(tmp)/'video.pending.mp4', Path('/src.mkv'), 7, 5)
+
     def test_scene_detector_preserves_existing_cut_and_flash_behavior(self):
         def frames(values):
             return np.array([np.full((36, 64), n, dtype=np.uint8) for n in values]).tobytes()

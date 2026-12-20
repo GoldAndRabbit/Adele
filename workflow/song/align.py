@@ -32,7 +32,10 @@ ANCHOR = 0.45  # 锚点置信度阈值
 STRAY_GAP = 2.5  # 一行里停顿超过这么久、后面只跟着一个单元：那个单元不算这一行
 
 KANA = re.compile(r"[぀-ヿ]")
+HANGUL = re.compile(r"[가-힣]")
+JP_HAN = re.compile(r"[぀-ヿ㐀-鿿]")
 CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯]")
+MIXED_SCRIPT = re.compile(r"[가-힣]+|[぀-ヿ㐀-鿿]+|[A-Za-z]+(?:['’][A-Za-z]+)*")
 ALL_INTERJ = set().union(*INTERJ.values()) | {"uh", "oh", "ah", "eh", "na", "la", "mm", "ooh", "woo", "yeah"}
 
 
@@ -67,23 +70,27 @@ def tokens(text):
     def opt_at(i):
         return any(a <= i < b for a, b in paren)
     if CJK.search(text):
-        pos = 0
-        for orig, hira in _hira(text):
-            i = text.find(orig, pos) if orig else pos
-            i = pos if i < 0 else i
-            j = i + len(orig)
-            pos = j
-            if re.search(r"[A-Za-z]", orig) and not CJK.search(orig):
-                for m in re.finditer(r"[A-Za-z]+(?:['’][A-Za-z]+)?", orig):
-                    w = m.group(0)
-                    k = _phon(w)
-                    if k:
-                        out.append((k, "w", i + m.start(), i + m.end(), opt_at(i) or w.lower() in ALL_INTERJ))
-                continue
-            kana = _norm_kana(hira if CJK.search(orig) else orig)
-            kana = re.sub(r"[^぀-ゟ㐀-鿿가-힯]", "", kana)
-            for c in kana:
-                out.append((c, "k", i, j, opt_at(i)))
+        for seg in MIXED_SCRIPT.finditer(text):
+            chunk = seg.group(0)
+            i = seg.start()
+            if HANGUL.match(chunk):
+                for offset, ch in enumerate(chunk):
+                    out.append((ch, "k", i + offset, i + offset + 1, opt_at(i + offset)))
+            elif JP_HAN.match(chunk):
+                pos = i
+                for orig, hira in _hira(chunk):
+                    at = text.find(orig, pos) if orig else pos
+                    at = pos if at < 0 else at
+                    end = at + len(orig)
+                    pos = end
+                    kana = _norm_kana(hira if JP_HAN.search(orig) else orig)
+                    kana = re.sub(r"[^぀-ゟ㐀-鿿]", "", kana)
+                    for ch in kana:
+                        out.append((ch, "k", at, end, opt_at(at)))
+            else:
+                k = _phon(chunk)
+                if k:
+                    out.append((k, "w", i, seg.end(), opt_at(i) or chunk.lower() in ALL_INTERJ))
         return out
     for m in re.finditer(r"[^\W\d_]+(?:['’][^\W\d_]+)*", text):
         w = m.group(0)
@@ -101,7 +108,13 @@ def sim(a, b):
     if a[1] != b[1]:
         return 0.0
     if a[1] == "k":
-        return 1.0 if a[0] == b[0] else 0.0
+        if a[0] == b[0]:
+            return 1.0
+        # 韩文同声母+元音（仅收音不同）允许软匹配，但低于 0.8 避免词网格误合并
+        if "가" <= a[0] <= "힣" and "가" <= b[0] <= "힣":
+            if (ord(a[0]) - 0xAC00) // 28 == (ord(b[0]) - 0xAC00) // 28:
+                return 0.75
+        return 0.0
     if len(a[0]) <= 2 or len(b[0]) <= 2:
         return 1.0 if a[0] == b[0] else 0.0
     from rapidfuzz import fuzz

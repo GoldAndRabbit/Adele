@@ -76,6 +76,45 @@ def compose_crop(image, size, framing):
     return image.crop((round(x0), round(y0), round(x0+crop_w), min(h, round(y0+crop_h)))).resize(size, Image.Resampling.LANCZOS)
 
 
+def trim_uniform_letterbox(image):
+    """裁掉封面母图上下对称的纯色信箱边（黑边、白边、米色/粉色 MV 边框）。"""
+    import numpy as np
+    arr = np.asarray(image.convert('RGB'), dtype=np.float32)
+    h, w, _ = arr.shape
+    if h < 100 or w < 100:
+        return image
+    max_bar = int(h * 0.18)
+    min_bar = max(4, int(h * 0.02))
+    if arr[:min_bar].std(axis=(0, 1)).mean() >= 10.0 or arr[-min_bar:].std(axis=(0, 1)).mean() >= 10.0:
+        return image
+    top_color = np.median(arr[:min_bar].reshape(-1, 3), axis=0)
+    bot_color = np.median(arr[-min_bar:].reshape(-1, 3), axis=0)
+    if float(np.abs(top_color - bot_color).max()) > 18.0:
+        return image
+
+    def scan_rows(rows, color):
+        count = 0
+        for row in rows:
+            if row.std(axis=0).mean() < 10.0 and float(np.abs(row.mean(axis=0) - color).max()) < 16.0:
+                count += 1
+            else:
+                break
+        return count
+
+    top = scan_rows(arr[:max_bar], top_color)
+    bot = scan_rows(arr[h - max_bar:][::-1], bot_color)
+    if top < min_bar or bot < min_bar:
+        return image
+    inner = arr[top:h - bot]
+    if inner.size == 0 or inner.std(axis=(0, 1)).mean() < 15.0:
+        return image
+    # 两侧也接近同色纯边时视为静态字卡（如 euphoria），不裁
+    if (arr[top:h - bot, :min_bar].std(axis=(0, 1)).mean() < 10.0
+            and float(np.abs(arr[top:h - bot, :min_bar].mean(axis=(0, 1)) - top_color).max()) < 16.0):
+        return image
+    return image.crop((0, top, w, h - bot))
+
+
 def faithful(input_path, output, palette=None):
     """Edge-preserving source treatment. A rejected oil can contribute color only."""
     image = cv2.imread(str(input_path))
@@ -242,16 +281,18 @@ def stage(request, directory):
         meta['cover_copy'] = job['copy']
     rows = []
     images = []
-    art = Image.open(mother).convert('RGB')
+    art = trim_uniform_letterbox(Image.open(mother).convert('RGB'))
     for (platform, ratio), size in SIZES.items():
         crop = compose_crop(art, size, job['framing'])
         position = {}
         image = branded_cover(c, item, crop, size=size, brand_scale=job['framing'].get('brand_scale', .70),
                               credit_bottom=job['framing'].get('credit_bottom_by_ratio', {}).get(ratio),
                               credit_offset=job['framing'].get('credit_offset_by_ratio', {}).get(ratio),
+                              credit_center_offset=job['framing'].get('credit_center_offset_by_ratio', {}).get(ratio, 0),
                               protected_boxes=job['framing'].get('credit_protected_boxes_by_ratio', {}).get(ratio, ()),
                               layout_review=position, replacement_copy=job.get('copy'),
-                              single_line_title=job['framing'].get('single_line_title', False))
+                              single_line_title=job['framing'].get('single_line_title', False),
+                              repair_credit_layout=job['framing'].get('repair_credit_layout', False))
         path = directory / (platform + '-' + ratio + '.jpg')
         image.save(path, quality=96, subsampling=0)
         filename = path.stem + '-' + digest(path)[:12] + '.jpg'

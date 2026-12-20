@@ -7,8 +7,21 @@
   ],
   "single_channel_pipeline": "stream",
   "content_audit_before_render": false,
+  "compliance_check_before_subtitles": true,
+  "compliance": {
+    "vlm_backend": "cloud",
+    "vlm_model": "qwen3.8-flash",
+    "vlm_ollama_host": "http://127.0.0.1:11434",
+    "vlm_ollama_models_dir": "/Volumes/harddisk_5T/adele-workflow/ollama-models",
+    "vlm_frames": 36,
+    "vlm_frames_per_sheet": 12,
+    "vlm_adaptive": false,
+    "vlm_tile_size": [384, 216]
+  },
   "worker": {
+    "remote_enabled": false,
     "remote": "zhaojing@192.168.3.10",
+    "remote_wait_seconds": 300,
     "key": "~/.ssh/adele_render_worker",
     "model": "/Users/gold/Library/Caches/adele/fibo2-edit-turbo-q4",
     "cover_remote_config": "/Volumes/harddisk_5T/adele-workflow/review-workspace/work/machines/secondary-fibo.json"

@@ -89,8 +89,11 @@ def worker(task_path, host):
                 from workflow.delivery import Remote
                 remote = Remote(host, Path(task.get("options", {}).get("key") or
                                            "~/.ssh/adele_render_worker"), "connection-check")
-                # Keep this host's single claimed song while its Mac reboots.
-                # A transport outage must not consume failures for the queue.
+                wait_limit = task.get("options", {}).get("remote_wait_seconds")
+                if wait_limit is None:
+                    wait_limit = 300
+                wait_started = time.monotonic()
+                # Wait briefly if the secondary Mac is rebooting, but never stall a batch forever.
                 while True:
                     record["stage"] = "waiting_for_host"
                     write_json(state_path, record)
@@ -103,6 +106,8 @@ def worker(task_path, host):
                             raise
                     except subprocess.TimeoutExpired:
                         pass
+                    if wait_limit >= 0 and (time.monotonic() - wait_started) >= wait_limit:
+                        raise RuntimeError(f"副机 {host} 超过 {int(wait_limit)} 秒无法连接，已释放任务避免阻塞批次")
                     print("等待副机 SSH 恢复：", host, flush=True)
                     if (task_path.parent.parent.parent / "PAUSED").exists():
                         record["status"] = "paused"
@@ -150,6 +155,9 @@ def worker(task_path, host):
                     row.get("status") == "needs_review" for row in record["stages"].values()) else "ready")
         except (Exception, SystemExit) as error:
             record.update(status="failed", error=str(error))
+            from .lyrics import ReferenceProviderUnavailable
+            if isinstance(error, ReferenceProviderUnavailable):
+                record["reference_provider_unavailable"] = True
             raise
         finally:
             if peer_delivery is not None and "delivery" not in record["stages"]:
@@ -393,10 +401,10 @@ def run_batch(batch, stages, options, *, resume=False, refresh=None):
                 record.update(status="failed", error=record.get("error") or f"worker exit {result.returncode}")
             with mutex:
                 state[key] = {**state[key], **record}
-                if record.get("status") == "failed" and "未获取到参考歌词" in record.get("error", ""):
+                if record.get("status") == "failed" and record.get("reference_provider_unavailable"):
                     reference_failures.add(key)
                     if len(reference_failures) >= 3:
-                        write_json(paused, {"mode": "drain_current_only", "reason": "连续三首取词失败，停止新派工并排查歌词服务",
+                        write_json(paused, {"mode": "drain_current_only", "reason": "连续三首遇到歌词服务异常，停止新派工并排查",
                                             "jobs": sorted(reference_failures)})
                 elif record.get("status") == "ready":
                     reference_failures.clear()

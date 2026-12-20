@@ -80,11 +80,35 @@ def subtitles(concert, item, options, host):
     if not options.get("force") and unchanged and render_subtitle(directory).is_file():
         return
     if not (directory / "lyrics.txt").is_file():
-        from .lyrics import stage_lyrics
+        from .lyrics import ReferenceProviderUnavailable, stage_lyrics
         errors = stage_lyrics(concert, Namespace(songs=[item["name"]], force=False))
         if not (directory / "lyrics.txt").is_file():
             detail = "; ".join(row["error"] for row in (errors or []))
-            raise ValueError("未获取到参考歌词：" + (detail or "歌词文件未生成"))
+            failure = ReferenceProviderUnavailable if any(row.get("provider_unavailable") for row in (errors or [])) else ValueError
+            raise failure("未获取到参考歌词：" + (detail or "歌词文件未生成"))
+    from workflow import compliance
+    if compliance.audit_before_subtitles_enabled():
+        compliance.check_pre(concert, item)
+        eff = compliance.effective_compliance(directory)
+        if eff["effective_level"] == "block":
+            print(f"合规前置拦截 {concert.slug}/{item['name']}：{eff.get('summary')}", flush=True)
+            preview_mp4 = directory / "preview.mp4"
+            if not preview_mp4.is_file():
+                info = read_json(directory / "song.json", {})
+                src = info.get("source_file") or read_json(concert.info, {}).get("source_file")
+                sl = info.get("slice")
+                if src and Path(src).is_file() and sl and len(sl) == 2 and float(sl[1]) > float(sl[0]):
+                    try:
+                        subprocess.run(
+                            ["ffmpeg", "-y", "-nostdin", "-v", "error",
+                             "-ss", f"{float(sl[0]):.3f}", "-i", str(src),
+                             "-t", f"{float(sl[1]) - float(sl[0]):.3f}",
+                             "-c", "copy", "-movflags", "+faststart", str(preview_mp4)],
+                            check=True, capture_output=True, timeout=60,
+                        )
+                    except Exception:
+                        pass
+            return {"status": "waiting_for_review", "compliance": eff}
     if host != "local":
         remote_subtitles(concert, item, host=host, key=options.get("key"), force=options.get("force", False))
     else:
@@ -93,6 +117,8 @@ def subtitles(concert, item, options, host):
         run_song(concert.slug, item["name"])
     from .speech_revision import apply_reviewed
     apply_reviewed(concert, item)
+    from workflow.timeline_anchor import export_song_anchor
+    export_song_anchor(concert, item)
 
 
 def posting(concert, item, options, host):
@@ -156,6 +182,14 @@ def covers(concert, item, options, host):
         if active[0].get("cover_copy") != credit:
             from workflow.cover_relayout import update_active_credit
             return update_active_credit(concert, item, credit, options)
+        if options.get("resume"):
+            posting = read_json(directory / "post/bili_upload.json", {})
+            paths = {row["ratio"]: (directory / "covers/ai" / row["file"]).resolve()
+                     for row in active[1]}
+            if all(posting.get(field) and Path(posting[field]).is_file()
+                   and Path(posting[field]).samefile(paths[ratio])
+                   for field, ratio in (("封面16:9", "16x9"), ("封面4:3", "4x3"))):
+                return {"status": "reused"}
         from workflow.delivery_bundle import sync_cover_release
         sync_cover_release(concert, item)
         return

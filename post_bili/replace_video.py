@@ -21,7 +21,7 @@ import requests
 from post_bili.edit_cover import HEADERS, bfs, complete_body, edit_payload, editor_view
 from post_bili.edit_description import public_description, redacted_error
 from post_bili.receipt import video_identity
-from post_bili.upload import bili_cookies, check_spec
+from post_bili.upload import bili_cookies, check_spec, paced, upload_cover
 from workflow.delivery_config import products_ready
 from workflow.live.paths import Concert, read_json, write_json
 from workflow.runtime import locked
@@ -134,7 +134,7 @@ def assert_preserved(after,expected):
     if actual!=expected:raise ValueError('回读资料与编辑前不同，需核查，禁止重复提交')
 
 
-def replacement_payload(before,target,body,uploaded):
+def replacement_payload(before,target,body,uploaded,*,uploaded_covers=None):
     validate_target(before,target,for_edit=True)
     payload=edit_payload(before,target['receipt'],body)
     if 'replacement_title' in target:
@@ -142,6 +142,11 @@ def replacement_payload(before,target,body,uploaded):
         if not isinstance(title, str) or not title.strip() or len(title) > 80:
             raise ValueError('新版投稿标题须为1至80字符')
         payload['title'] = title
+    if uploaded_covers:
+        if uploaded_covers.get('cover'):
+            payload['cover'] = uploaded_covers['cover']
+        if uploaded_covers.get('cover43'):
+            payload['cover43'] = uploaded_covers['cover43']
     if (before['archive'].get('desc_v2') and
         ''.join(p.get('raw_text','') for p in before['archive']['desc_v2'])==body):
         payload['desc_v2']=before['archive']['desc_v2']
@@ -183,13 +188,16 @@ def reconcile(directory,target,folder,record,*,http=requests):
             previous_video_identity=target.get('previous_video_identity'),
             previous_cid=record['previous_cid'],cid=pages[0]['cid'],
             desc=record['preserved']['desc'],title=record['preserved']['title'])
+        if record.get('cover_files'):
+            receipt['cover'] = record['cover_files']['cover']
+            receipt['cover43'] = record['cover_files']['cover43']
         # Keep the original BV/aid and original submission history.
         write_json(Path(directory)/'post/publish.json',receipt)
     write_json(folder/'online-after.json',after);write_json(folder/'state.json',record)
     return record
 
 
-def replace(directory,target,folder,*,http=requests):
+def replace(directory,target,folder,*,http=requests,with_covers=False):
     directory,folder=Path(directory),Path(folder);record=read_json(folder/'state.json')
     if record['status'] in ('submitting','accepted_pending_verification','verified'):
         return reconcile(directory,target,folder,record,http=http)
@@ -205,13 +213,33 @@ def replace(directory,target,folder,*,http=requests):
         old_cid=baseline['videos'][0]['cid']
     if before['videos'][0]['cid']!=old_cid:raise ValueError('线上视频已有其他修改，保留现状')
     page=read_json(directory/'post/bili_upload.json',{})
-    body=complete_body(before['archive']['desc'],[page.get('简介'),target['receipt'].get('desc'),public_description(target['bvid'])])
+    if 'replacement_desc' in target:
+        body=str(target['replacement_desc'])
+    else:
+        body=complete_body(before['archive']['desc'],[page.get('简介'),target['receipt'].get('desc'),public_description(target['bvid'])])
+    uploaded_covers=None
+    if with_covers or target.get('with_covers'):
+        c16, c43 = Path(page.get('封面16:9') or ''), Path(page.get('封面4:3') or '')
+        if not (c16.is_file() and c43.is_file()):
+            raise ValueError('缺少本地新版16:9或4:3封面，禁止合并替换')
+        uploaded_covers = dict(record.get('uploaded_covers') or {})
+        cover_files = {'cover': str(c16), 'cover43': str(c43)}
+        if record.get('cover_files') != cover_files:
+            uploaded_covers = {}
+        for key, path in (('cover', c16), ('cover43', c43)):
+            if key not in uploaded_covers:
+                uploaded_covers[key] = upload_cover(path)
+        record['cover_files'] = cover_files
+        record['uploaded_covers'] = uploaded_covers
     write_json(folder/'online-before-edit.json',before)
     record.update(status='submitting',submit_started_at=now(),previous_cid=old_cid,
                   preserved=preservation(before,body),attempts=record.get('attempts',0)+1)
-    payload=replacement_payload(before,target,body,record['uploaded'])
+    payload=replacement_payload(before,target,body,record['uploaded'],uploaded_covers=uploaded_covers)
     if 'replacement_title' in target:
         record['preserved']['title'] = payload['title']
+    if uploaded_covers:
+        record['preserved']['cover'] = bfs(uploaded_covers['cover'])
+        record['preserved']['cover43'] = bfs(uploaded_covers['cover43'])
     write_json(folder/'state.json',record)
     response=http.post('https://member.bilibili.com/x/vu/web/edit',
         params={'csrf':bili_cookies()['bili_jct']},cookies=bili_cookies(),json=payload,
@@ -229,7 +257,7 @@ def replace(directory,target,folder,*,http=requests):
     return reconcile(directory,target,folder,record,http=http)
 
 
-def run(targets_file,*,submit=False,watch=False):
+def run(targets_file,*,submit=False,watch=False,with_covers=False):
     targets_file=Path(targets_file);config=read_json(targets_file);base=targets_file.parent
     statefile=base/'replacement_status.json';targets=config['targets']
     if len({t['bvid'] for t in targets})!=len(targets):raise ValueError('目标BV重复')
@@ -238,6 +266,7 @@ def run(targets_file,*,submit=False,watch=False):
         concert=Concert(target.get('concert') or config['concert'])
         directory=concert.song_dir(concert.item(target['song']))
         folder=base/concert.slug/target['song'] if 'concert' in target else base/target['song']
+        folder.mkdir(parents=True,exist_ok=True)
         jobs.append((target,directory,folder))
     if len({directory.resolve() for _,directory,_ in jobs}) != len(jobs):
         raise ValueError('替换计划重复引用同一成片')
@@ -310,7 +339,7 @@ def run(targets_file,*,submit=False,watch=False):
                 if record['status']!='verified':
                     editing=record['status'] in edit_ready
                     try:
-                        record=replace(d,target,folder)
+                        record=paced(lambda: replace(d,target,folder,with_covers=with_covers)) if editing else replace(d,target,folder,with_covers=with_covers)
                         print(target['song'],target['bvid'],record['status'],flush=True)
                     except (requests.ConnectionError,requests.Timeout) as error:
                         if not watch or isinstance(error,requests.exceptions.SSLError):
@@ -320,7 +349,7 @@ def run(targets_file,*,submit=False,watch=False):
                         record=read_json(folder/'state.json')
                         issue=redacted_error(error)
                         print(target['song'],'连接中断，保留状态',record['status'],issue,flush=True)
-                    time.sleep(60 if editing else 5)
+                    time.sleep(5)
                 row={'song':target['song'],'bvid':target['bvid'],'status':record['status'],'cid':record.get('cid')}
                 if issue:
                     row['error']=issue
@@ -334,9 +363,10 @@ def run(targets_file,*,submit=False,watch=False):
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('targets',type=Path)
     parser.add_argument('--submit',action='store_true');parser.add_argument('--watch',action='store_true')
+    parser.add_argument('--with-covers',action='store_true',help='在同一次视频替换编辑中一并更新本地16:9和4:3封面')
     args=parser.parse_args()
     if not args.submit:
-        print(run(args.targets),flush=True)
+        print(run(args.targets,with_covers=args.with_covers),flush=True)
         return
     cooldown_path=args.targets.parent/'cooldown.json'
     while True:
@@ -344,7 +374,7 @@ def main():
         while time.time()<cooldown.get('until',0):
             time.sleep(min(30,cooldown['until']-time.time()))
         try:
-            print(run(args.targets,submit=args.submit,watch=args.watch),flush=True);break
+            print(run(args.targets,submit=args.submit,watch=args.watch,with_covers=args.with_covers),flush=True);break
         except Exception as error:
             limited=isinstance(error,PlatformCooldown) or (isinstance(error,requests.HTTPError)
                 and error.response is not None and error.response.status_code in (412,429)) or (

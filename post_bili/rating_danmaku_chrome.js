@@ -43,18 +43,25 @@ async function main(mode, profile, path) {
       url: () => page.url(),
       goto: url => page.goto(url, { waitUntil: "domcontentloaded", timeout: 20000 }),
       reload: () => page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }),
+      csrf: async () => {
+        const cookies = await context.cookies("https://api.bilibili.com");
+        return cookies.find(c => c.name === "bili_jct")?.value ?? "";
+      },
     };
     const runner = createRatingRunner(tab, result => {
       if (throttled && result.status === "pending_verification") throw Error("platform cooldown");
+      job.result = { ...result, checked_at: new Date().toISOString() };
       saveResult(path, job, result);
     });
     try {
       await runner.run(job);
       return throttled ? 4 : 0;
-    } catch {
+    } catch (error) {
       if (throttled) return 4;
-      if (new URL(page.url()).hostname === "passport.bilibili.com" ||
-          await page.getByText(/^(请先登录|账号未登录|登录失效)$/).first().isVisible()) return 3;
+      if (String(error?.message || error).includes("登录") ||
+          new URL(page.url()).hostname === "passport.bilibili.com" ||
+          await page.getByText(/^(请先登录|账号未登录|登录失效)$/).first().isVisible().catch(() => false)) return 3;
+      console.error(String(error?.stack || error));
       return 1;
     }
   } finally {

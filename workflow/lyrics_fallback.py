@@ -5,10 +5,59 @@ the actual video. No fuzzy title match or unrelated cover is accepted here.
 """
 import re
 import time
+import json
+from urllib.parse import urlsplit
 
 from workflow.get_ytb_lyrics_from_link import normalized
 
 API = 'https://lrclib.net/api'
+
+
+def utaten_reference(session, url, title, artist):
+    """Read an explicitly registered Japanese lyric page and verify its identity."""
+    from bs4 import BeautifulSoup
+    from workflow.lyrics_library import reference_lookup, store
+
+    parsed = urlsplit(url)
+    if (parsed.scheme != 'https' or parsed.netloc != 'utaten.com'
+            or not re.fullmatch(r'/lyric/[a-z0-9]+/', parsed.path)
+            or parsed.query or parsed.fragment):
+        raise ValueError('UtaTen 歌词参考链接无效')
+    cached = reference_lookup(artist, title, 'utaten')
+    if cached and cached['url'] == url:
+        return cached['url'], cached['plain'], cached['sections'], cached['facts']
+    response = session.get(url, timeout=20)
+    response.raise_for_status()
+    page = BeautifulSoup(response.text, 'html.parser')
+    for node in page.select('script[type="application/ld+json"]'):
+        try:
+            composition = json.loads(node.get_text())
+        except ValueError:
+            continue
+        if isinstance(composition, dict) and composition.get('@type') == 'MusicComposition':
+            break
+    else:
+        raise ValueError(f'UtaTen 缺少可核对的曲目资料：{url}')
+    recorded = composition.get('recordedAs') or {}
+    by_artist = (recorded.get('byArtist') or {}).get('name') or ''
+    actual_title = composition.get('name') or ''
+    if normalized(actual_title) != normalized(title) or normalized(by_artist) != normalized(artist):
+        raise ValueError(f'UtaTen 曲目或歌手不匹配：{actual_title} / {by_artist}')
+    body = page.select_one('.lyricBody .hiragana')
+    if body is None:
+        raise ValueError(f'UtaTen 未提供歌词正文：{url}')
+    for annotation in body.select('.rt, rt, rp'):
+        annotation.decompose()
+    for br in body.find_all('br'):
+        br.replace_with('\n')
+    lines = [line.strip() for line in body.get_text().splitlines() if line.strip()]
+    if len(lines) < 3:
+        raise ValueError(f'UtaTen 歌词正文不完整：{url}')
+    text = '\n'.join(lines) + '\n'
+    facts = {'provider': 'utaten', 'title': actual_title, 'artists': by_artist,
+             'primary_artist': by_artist, 'url': url}
+    store(artist, title, 'utaten', url, dict(url=url, plain=text, sections=text, facts=facts))
+    return url, text, text, facts
 
 
 def request(session, params, endpoint='get'):
@@ -54,7 +103,8 @@ def reference(session, title, artist):
 
 
 def matched_reference(row, base, guests, artist):
-    from workflow.live.lyrics import clean_text
+    from workflow.live.line_match import script_of, units
+    from workflow.live.lyrics import clean_text, guess_lang
     if not isinstance(row, dict):
         return None
     actual, credited = credits(row.get('trackName') or '')
@@ -74,7 +124,9 @@ def matched_reference(row, base, guests, artist):
         plain = re.sub(r'(?m)^(?:\[\d+:\d+(?:\.\d+)?\])+\s*', '', row['syncedLyrics'])
         plain = re.sub(r'(?m)^\[(?:ar|al|ti|by|offset):[^\]]*\]\s*$', '', plain)
     plain = clean_text(plain or '').strip()
-    if len([x for x in plain.splitlines() if x.strip()]) < 3 or len(plain.split()) < 20:
+    lang = guess_lang(plain)
+    count = units(plain, lang) if script_of(lang) == 'cjk' else len(plain.split())
+    if len([x for x in plain.splitlines() if x.strip()]) < 3 or count < 20:
         return None
     url = API + '/get/' + str(row['id'])
     facts = {'provider': 'lrclib', 'title': row['trackName'], 'artists': singer,

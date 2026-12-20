@@ -74,6 +74,16 @@ def sync(directory, title, folder, *, receipt=None, session=None, expected_befor
             write_json(record_path, record)
         response.raise_for_status()
         result = response.json()
+        # Expired Bilibili activity (`21004`/`21028`): clear mission_id and retry once cleanly.
+        if result.get('code') in (21004, 21028) and payload.get('mission_id'):
+            payload['mission_id'] = 0
+            payload.pop('topic_id', None)
+            payload.pop('topic_detail', None)
+            response = http.post('https://member.bilibili.com/x/vu/web/edit',
+                                 params={'csrf':cookies['bili_jct']}, cookies=cookies,
+                                 json=payload, headers=HEADERS, timeout=30)
+            response.raise_for_status()
+            result = response.json()
         if result.get('code') != 0:
             record.update(status='rejected_before_acceptance', error_code=result.get('code'))
             write_json(record_path, record)

@@ -40,7 +40,8 @@ POSTING_STATE = ROOT / "work" / "bili-posting" / "pacing.json"
 POSTING_INTERVAL = (480, 600)
 POSTING_GROUP_SIZE = 6
 POSTING_GROUP_REST = (780, 900)  # 每第 6 首之后，在组内间隔之上再多 5 分钟
-POSTING_RATE_LIMIT_REST = 1800
+# 三次实测都在连续投满约 51 首后被限，之后 30 多小时内的提交都被拒；半小时后再试只会白白多被拒几次。
+POSTING_RATE_LIMIT_REST = 24 * 3600
 POSTING_RATE_LIMIT_EXIT = 75
 
 # 每次投稿固定的选项（对应 B 站投稿页上的勾选项），要改默认就改这里；字段名是 B 站投稿接口的
@@ -104,14 +105,16 @@ def from_page(j):
     f = {"video": j["视频文件"], "cover": j["封面16:9"], "cover43": j["封面4:3"], "title": j["标题"], "copyright": COPYRIGHT[j["类型"]],
          "source": j["转载来源"] or "", "tid": int(j["分区"]), "tid_v2": j["新版分区"] or None, "tag": list(j["标签"]),
          "topic": j.get("话题") or "", "topic_id": j.get("话题ID") or None, "mission_id": j.get("活动ID") or None,
-         "desc": j["简介"], "dtime": dtime_of(j["定时发布"]) if j["定时发布"] else None, "is_only_self": VISIBLE[j["可见范围"]]}
+         "desc": j["简介"], "dtime": dtime_of(j["定时发布"]) if j["定时发布"] else None, "is_only_self": VISIBLE[j["可见范围"]],
+         "minimalist": bool(j.get("极简模式")),
+         "compliance_sanitized": bool(j.get("合规删句"))}
     f.update({api: int(bool(j[k])) for k, api in SWITCHES})
     return f
 
 
 # 标签固定格式：{歌手中文名} {歌手英文名} {演唱会名} + 下面这几个
-TAGS_FIXED = ["Billboard", "格莱美", "双语字幕"]
-from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX, TAG_MAX, TAG_LEN, INTRO_SECTIONS, normalize_tags
+TAGS_FIXED = ["音乐分享官", "中英字幕", "高清修复"]
+from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MIN_ACCEPTED, DESC_MAX, TAG_MAX, TAG_LEN, INTRO_SECTIONS, normalize_tags, tags_for_genre
 DTIME_MIN = 4 * 3600        # 定时发布至少在提交后 4 小时
 
 
@@ -194,7 +197,9 @@ def check_spec(video):
     return f"{v.get('width')}x{v.get('height')} {fps:.0f}fps · {a.get('codec_name')} {a.get('sample_rate')}Hz/{bits}bit", problems
 
 
-def tags_of(names):
+def tags_of(names, *, genre=None, event_en="", event_zh="", subtitle_label=None):
+    if genre:
+        return tags_for_genre(genre, names, event_en=event_en, event_zh=event_zh, subtitle_label=subtitle_label)
     return normalize_tags([*names, *TAGS_FIXED])
 
 
@@ -206,14 +211,38 @@ def dtime_of(at):
 def generate(d, a):
     """从投稿草稿、成品、封面和 DEFAULTS 拼出完整的投稿内容（bili_upload.json 的格式）。"""
     post, source, names = load_post(d)
-    from workflow.bili_title import for_post
+    from workflow.bili_title import detect_content_genre, for_post, split_artist_names, subtitle_label_for_dir
+    from workflow.artist_nicknames import artist_nicknames
     post = {**post, "title": for_post(d, post)}
     video = d / "post" / f"{d.name} 4K60FPS Sub-WaterMark.mp4"
     cover = Path(a.cover).resolve() if a.cover else picked_cover(d, post)
     rel = lambda p: path_label(p) if p else None
-    f = {**DEFAULTS, "video": rel(video), "cover": rel(cover), "cover43": rel(picked_cover(d, post, r43=True)), "title": post.get("title") or "", "desc": description(post),
-         "tag": tags_of((read_json(d / "presentation_preferences.json", {}).get("tags") or [*names, DEFAULTS["topic"], *post.get("tags", [])])), "source": a.source if a.source is not None else source,
+    song_meta = post.get("song") or {}
+    perf_meta = post.get("performance") or {}
+    artist_en_raw = song_meta.get("artist") or (names[1] or "")
+    artist_zh_raw = song_meta.get("artist_zh") or (names[0] or "")
+    ev_en_raw = perf_meta.get("event_en") or ""
+    ev_zh_raw = perf_meta.get("event_zh") or perf_meta.get("event") or (names[2] or "")
+    genre = detect_content_genre(artist_en_raw, artist_zh_raw, ev_en_raw, ev_zh_raw, song_meta.get("title") or "", d.parent.name)
+    sub_lbl = subtitle_label_for_dir(d, genre=genre)
+    # Search keywords removed from title live cleanly in Tags (all artists, nicknames, song translation, event names)
+    en_artists = split_artist_names(artist_en_raw)
+    nick_tags = [artist_nicknames(en)[0] for en in en_artists if artist_nicknames(en)]
+    default_tag_pool = [
+        *names, *en_artists, *nick_tags,
+        song_meta.get("title_zh"), ev_en_raw, ev_zh_raw,
+        DEFAULTS["topic"], *post.get("tags", []),
+    ]
+    saved_prefs_tags = read_json(d / "presentation_preferences.json", {}).get("tags")
+    c_info = read_json(ROOT / "concerts" / d.parent.name / "concert.json", {}) or {}
+    sj_info = read_json(d / "song.json", {}) or {}
+    empty_desc = bool(c_info.get("empty_desc") or sj_info.get("empty_desc"))
+    f = {**DEFAULTS, "video": rel(video), "cover": rel(cover), "cover43": rel(picked_cover(d, post, r43=True)), "title": post.get("title") or "",
+         "desc": "" if empty_desc else description(post),
+         "tag": tags_of(saved_prefs_tags or default_tag_pool, genre=genre, event_en=ev_en_raw, event_zh=ev_zh_raw, subtitle_label=sub_lbl), "source": a.source if a.source is not None else source,
          "dtime": int(datetime.strptime(a.at, "%Y-%m-%d %H:%M").timestamp()) if a.at else None}
+    if empty_desc:
+        f["minimalist"] = True
     if a.tid:
         f["tid"] = a.tid
     if a.tid_v2:
@@ -223,6 +252,8 @@ def generate(d, a):
     from workflow.delivery_bundle import posting_paths
     paths = posting_paths(d)["bilibili"]
     page = to_page(f)
+    if f.get("minimalist"):
+        page["极简模式"] = True
     from workflow.bili_title import apply_submission_names
     apply_submission_names(page, d, post)
     if paths["input_video_path"]:
@@ -241,18 +272,44 @@ def generate(d, a):
     return page
 
 
-def check(f):
+def _allows_empty_desc(f, directory=None):
+    if f.get("minimalist"):
+        return True
+    if directory is not None:
+        c_info = read_json(ROOT / "concerts" / Path(directory).parent.name / "concert.json", {}) or {}
+        sj_info = read_json(Path(directory) / "song.json", {}) or {}
+        if c_info.get("empty_desc") or sj_info.get("empty_desc"):
+            return True
+    return False
+
+
+def check(f, directory=None):
     """提交前检查：有一项不过就不投。返回 (成品规格, 问题列表)。"""
     errors, spec = [], ""
     title, desc, tags = f.get("title") or "", f.get("desc") or "", f.get("tag") or []
     if not title or len(title) > TITLE_MAX:
         errors.append(f"标题 {len(title)} 字（要 1~{TITLE_MAX} 字）")
-    if not DESC_MIN <= len(desc) <= DESC_MAX:
-        errors.append(f"简介 {len(desc)} 字（要 {DESC_MIN}~{DESC_MAX} 字）")
+    if _allows_empty_desc(f, directory):
+        if len(desc) > DESC_MAX:
+            errors.append(f"简介 {len(desc)} 字（极简模式不可超过 {DESC_MAX} 字）")
+    elif f.get("compliance_sanitized"):
+        if not 1 <= len(desc) <= DESC_MAX:
+            errors.append(f"简介 {len(desc)} 字（合规删句后须为 1~{DESC_MAX} 字）")
+    elif not DESC_MIN_ACCEPTED <= len(desc) <= DESC_MAX:
+        errors.append(f"简介 {len(desc)} 字（要 {DESC_MIN_ACCEPTED}~{DESC_MAX} 字）")
     if f.get("topic") and f["topic"] not in tags:
         errors.append(f"参与了话题「{f['topic']}」，标签里也要有它")
     if len(tags) > TAG_MAX or any(len(t) > TAG_LEN for t in tags):
         errors.append(f"标签最多 {TAG_MAX} 个、每个不超过 {TAG_LEN} 字")
+    if any("," in t or "，" in t for t in tags):
+        errors.append("标签不能包含逗号（B站会按逗号拆成多个标签）")
+    from workflow.compliance import upload_compliance_errors, scan_text_rules
+    if directory is not None:
+        errors.extend(upload_compliance_errors(directory, f))
+    else:
+        quick = scan_text_rules({"title": title, "tags": " ".join(tags), "desc": desc})
+        if quick["level"] == "block":
+            errors.append(f"投稿文案命中高危红线（🔴 BLOCK）：{'；'.join(quick['points'][:2])}")
     if f.get("copyright") == 2 and not f.get("source"):
         errors.append("类型是「转载」必须填「转载来源」；不填来源就把类型改成「自制」")
     if not f.get("cover") or not (ROOT / f["cover"]).exists():
@@ -285,10 +342,21 @@ def upload_cover(path):
     from PIL import Image
     buf = io.BytesIO()
     Image.open(ROOT / path).convert("RGB").save(buf, "JPEG", quality=95)
+    import time
     jar = bili_cookies()
-    r = requests.post("https://member.bilibili.com/x/vu/web/cover/up", cookies=jar, timeout=60,
-                      headers={"User-Agent": "Mozilla/5.0", "Referer": "https://member.bilibili.com/platform/upload/video/frame"},
-                      data={"cover": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(), "csrf": jar.get("bili_jct", "")})
+    payload = {"cover": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(), "csrf": jar.get("bili_jct", "")}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://member.bilibili.com/platform/upload/video/frame"}
+    r = None
+    for attempt in range(3):
+        try:
+            r = requests.post("https://member.bilibili.com/x/vu/web/cover/up", cookies=jar, timeout=60,
+                              headers=headers, data=payload)
+            break
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if attempt < 2:
+                time.sleep(3.0 * (attempt + 1))
+                continue
+            raise
     j = r.json()
     if j.get("code") != 0 or not (j.get("data") or {}).get("url"):
         sys.exit(f"4:3 封面上传失败：B 站返回 {j.get('code')} {j.get('message')}（登录过期就 renew 或重新 login）")
@@ -352,15 +420,20 @@ def show(d, f, spec, errors):
         print(f"✗ {e}")
 
 
-def submit(d, fields, cmd):
-    """Serialize submissions and preserve the posting cadence across restarts."""
+def paced(action):
+    """Run one outward Bilibili write under the shared posting cadence.
+
+    Uploads, video replacements, title and cover edits all draw from the same
+    pacing state, so a mix of them can never exceed the agreed rate.
+    """
     from workflow.live.paths import read_json, write_json
     from workflow.runtime import locked
 
     with locked(POSTING_STATE.with_suffix(".lock"), blocking=True):
         state = read_json(POSTING_STATE, {})
         if state.get("cooldown_until", 0) > time.time():
-            print("B 站投稿频率限制仍在冷却，保留队列。", file=sys.stderr, flush=True)
+            resume = datetime.fromtimestamp(state["cooldown_until"]).strftime("%m-%d %H:%M")
+            print(f"B 站投稿频率限制仍在冷却，{resume} 之前不提交，保留队列。", file=sys.stderr, flush=True)
             raise SystemExit(POSTING_RATE_LIMIT_EXIT)
         while (wait := state.get("next_at", 0) - time.time()) > 0:
             time.sleep(wait)
@@ -371,7 +444,7 @@ def submit(d, fields, cmd):
         state = {"group_progress": count, "next_at": time.time() + gap}
         write_json(POSTING_STATE, state)
         try:
-            submit_video(d, fields, cmd)
+            return action()
         except SystemExit as error:
             if error.code == POSTING_RATE_LIMIT_EXIT:
                 state["cooldown_until"] = time.time() + POSTING_RATE_LIMIT_REST
@@ -379,6 +452,11 @@ def submit(d, fields, cmd):
         finally:
             state["next_at"] = time.time() + gap
             write_json(POSTING_STATE, state)
+
+
+def submit(d, fields, cmd):
+    """Serialize submissions and preserve the posting cadence across restarts."""
+    return paced(lambda: submit_video(d, fields, cmd))
 
 
 def submit_video(d, fields, cmd):
@@ -487,7 +565,7 @@ def main():
     apply_submission_names(page, d, load_post(d)[0])
     f = from_page(page)
     video_identity(d, f["video"])
-    spec, errors = check(f)
+    spec, errors = check(f, directory=d)
     policy = read_json(d / "metadata_policy.json")
     if policy is not None:
         if __package__:

@@ -15,7 +15,7 @@ import numpy as np
 
 from workflow import dual_render as render
 from workflow.live.paths import ROOT
-from workflow.original_master import video_recipe
+from workflow.original_master import seek_args, video_recipe
 
 
 def valid_audio(path, duration, probe):
@@ -120,7 +120,8 @@ def encode(policy, source, output, cache, platform, probe, ff, status):
     rate, width, height, filters = video_recipe(video, policy.get('input_color_matrix'))
     start, end = policy['slice']
     duration = end-start
-    source_input = ['-ss', str(start)]
+    before_seek, after_seek = seek_args(start)
+    source_input = list(before_seek)
     if policy.get('audio_decoder'):
         source_input += ['-c:a', policy['audio_decoder']]
     source_input += ['-i', str(source)]
@@ -128,11 +129,11 @@ def encode(policy, source, output, cache, platform, probe, ff, status):
     t = time.monotonic()
     needs_interpolation = rate != Fraction(60)
     status('流式准备：音频和切镜索引（不写入中间视频）')
-    audio_args = ['-map', '0:a:0', '-t', str(duration), '-c:a', 'flac',
+    audio_args = [*after_seek, '-map', '0:a:0', '-t', str(duration), '-c:a', 'flac',
                   '-ar', '48000', '-sample_fmt', 's32', '-bits_per_raw_sample', '24', str(audio)]
     command = [*ff, *source_input, *audio_args]
     if needs_interpolation:
-        command += ['-map', '0:v:0', '-an', '-t', str(duration), '-vf',
+        command += [*after_seek, '-map', '0:v:0', '-an', '-t', str(duration), '-vf',
                     ','.join([*filters, 'scale=64:36', 'format=gray']),
                     '-r', str(rate), '-fps_mode', 'cfr', '-f', 'rawvideo', 'pipe:1']
     with (output / 'stream-prepare.log').open('w') as log:
@@ -162,7 +163,7 @@ def encode(policy, source, output, cache, platform, probe, ff, status):
               '-loop', '1', '-framerate', '60', '-i', str(ROOT/'assets/adele-logo.png'),
               '-i', str(audio)]
     decode = [*ff, '-progress', str(output/'stream-decode.progress'), *source_input,
-              '-t', str(duration), '-map', '0:v:0', '-an', '-vf', ','.join(filters),
+              *after_seek, '-t', str(duration), '-map', '0:v:0', '-an', '-vf', ','.join(filters),
               '-r', str(rate), '-fps_mode', 'cfr', '-pix_fmt', 'nv12', '-f', 'rawvideo', 'pipe:1']
     status('单渠道流式：苹果插帧 → 字幕/水印 → 苹果HEVC编码')
     processes = []

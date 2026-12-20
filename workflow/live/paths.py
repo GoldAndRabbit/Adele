@@ -65,7 +65,7 @@ def write_json(path, data):
 REVIEW_REVISION = ROOT / "work" / ".review-library-revision"
 REVIEW_INDEX_FILES = {"concert.json", "setlist.json", "browser_previews.json",
                       "vertical_source.json", "delivery_bundle.json", "variants.json",
-                      "masters.json", "workflow_status.json"}
+                      "masters.json", "workflow_status.json", "full_concert.json"}
 
 
 class Concert:
@@ -108,6 +108,23 @@ class Concert:
     def song_items(self):
         return [it for it in self.items() if it["kind"] == "song"]
 
+    def full_concert_item(self):
+        """Return the `00_full_concert` preview descriptor if present (isolated from `song_items()`)."""
+        meta = read_json(self.dir / "full_concert.json", None)
+        d = self.songs / "00_full_concert"
+        if not meta or not d.is_dir():
+            return None
+        cinfo = read_json(self.info, {}) or {}
+        return {
+            "idx": 0,
+            "name": "00_full_concert",
+            "title": meta.get("title") or f"【完整全场】{cinfo.get('title_short') or cinfo.get('title_zh') or self.slug}",
+            "artist": cinfo.get("artist") or "",
+            "kind": "full_concert",
+            "notes": "完整全篇演唱会预览版（与拆分单曲共享字幕时间锚点）",
+            "is_full_concert": True,
+        }
+
     def song_dir(self, it):
         return self.songs / it["name"]
 
@@ -122,7 +139,11 @@ class Concert:
         return d
 
     def item(self, key):
-        """按序号（8 / "08"）或目录名找歌单条目。"""
+        """按序号（8 / "08"）或目录名找歌单条目（同时支持 00_full_concert 全场预览条目）。"""
+        if str(key) in ("00_full_concert", "0", "00"):
+            fc = self.full_concert_item()
+            if fc is not None:
+                return fc
         for it in self.items():
             if str(key) in (it["name"], str(it["idx"]), f"{it['idx']:02d}"):
                 return it

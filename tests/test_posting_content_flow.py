@@ -57,7 +57,7 @@ class PostingContentTests(unittest.TestCase):
     def test_upload_preflight_rejects_placeholder_intro(self):
         from post_bili.upload import check
         _, errors = check({'title':'Hello','desc':'占位简介','tag':[]})
-        self.assertTrue(any('简介' in message and '1800' in message for message in errors))
+        self.assertTrue(any('简介' in message and '200' in message for message in errors))
 
     def test_standard_package_accepts_current_title_rule(self):
         from workflow.live.package import validate_presentation
@@ -73,6 +73,22 @@ class PostingContentTests(unittest.TestCase):
         with patch('workflow.live.package.post_title',return_value=self.draft['title']),patch('workflow.live.package.subtitle_line',return_value='现场'):
             with self.assertRaisesRegex(ValueError,'简介'):
                 validate_presentation(self.c,self.item)
+
+    def test_selection_posting_uses_the_songs_artist_and_event(self):
+        from workflow.live.package import post_title, validate_presentation
+
+        write_json(self.c.info, {'input_kind': 'single', 'selection_only': True,
+                                'title_zh': '选品流单曲'})
+        self.draft['performance'] = {'event': '第64届格莱美奖'}
+        write_json(self.c.directory / 'post_draft.json', self.draft)
+        self.draft['title'] = post_title(self.c, self.item)
+        write_json(self.c.directory / 'post_draft.json', self.draft)
+
+        self.assertIn('Adele', self.draft['title'])
+        self.assertIn('第64届格莱美奖', self.draft['title'])
+        self.assertNotIn('选品流单曲', self.draft['title'])
+        self.assertIn('第64届格莱美奖', validate_presentation(self.c, self.item)['cover_subtitle'])
+        self.assertIn('第64届格莱美奖', write_bundle(self.c, self.item)['bilibili']['标题'])
 
     def test_retired_exported_cover_is_not_kept_as_an_active_selection(self):
         saved=read_json(self.c.directory/'post/bili_upload.json')

@@ -9,6 +9,38 @@ from workflow import make_cover as cover
 
 
 class CoverLayoutTests(unittest.TestCase):
+    def test_songti_black_fills_only_missing_credit_glyph(self):
+        credit = "田柾国 Jung Kook"
+        normal = cover.font("sub", 110)
+        runs = cover.cover_font_runs(credit, normal)
+        self.assertEqual([word for word, _ in runs], ["田", "柾", "国 Jung Kook"])
+        self.assertEqual([face.getname() for _, face in runs],
+                         [("Songti SC", "Black"), ("Songti SC", "Bold"), ("Songti SC", "Black")])
+        self.assertTrue(all(face.size == normal.size for _, face in runs))
+        _, face, baseline, stroke, _ = cover.compact_credit_layout("Seven", credit, "cjk", 1920, 1080)[-1]
+        canvas = Image.new("RGBA", (1920, 1080))
+        cover.draw_text(canvas, (960, baseline), credit, face, stroke=stroke)
+        self.assertLessEqual(canvas.getbbox()[3], round(1080 * .85))
+
+    def test_hangul_title_has_glyphs_in_both_landscape_sizes(self):
+        title = "작은 것들을 위한 시 (Boy With Luv)"
+        credit = "防弹少年团 BTS 舞蹈练习版"
+        for size in ((1920, 1080), (1440, 1080)):
+            with self.subTest(size=size):
+                args = cover.build_parser().parse_args([
+                    "--name", "test", "--title", title, "--subtitle", credit,
+                ])
+                args.compact_credits = args.exact_subtitle = True
+                with patch.object(cover, "layout_faces", return_value=[]), \
+                        patch.object(cover, "draw_text_tracked") as draw:
+                    cover.compose(Image.new("RGB", size), args)
+                for call in draw.call_args_list[:-1]:
+                    text, face = call.args[3:5]
+                    missing = bytes(face.getmask(chr(0x10FFFF)))
+                    self.assertNotEqual(bytes(face.getmask("작")), missing)
+                    self.assertEqual(face.getname(), ("Apple SD Gothic Neo", "Heavy"))
+                self.assertEqual(draw.call_args.args[4].getname(), cover.font("sub", 64).getname())
+
     def test_pink_heart_is_colored_and_measured_in_the_cover_title(self):
         face = cover.font("sans", 96)
         title = "u + me = 🩷"
@@ -179,6 +211,30 @@ class CoverLayoutTests(unittest.TestCase):
                                      round(size[1]*.85))
             with self.assertRaises(ValueError):
                 cover.compact_credit_layout('One', 'Lorde', 'cjk', *size, requested_offset=-20)
+
+    def test_repair_layout_preserves_credit_size_and_clears_face_and_brand(self):
+        report = {}
+        cover.repair_credit_layout('A Long Song Title', 'Artist Name', 'cjk', 1440, 1080,
+            faces=[(540, 220, 350, 295)], protected_boxes=[(48, 20, 280, 240)], review=report)
+        self.assertEqual(report['protected_overlap'], 0)
+        self.assertEqual(report['subtitle_font'], cover.cover_credit_font_size(1440, 1080))
+        self.assertLessEqual(report['ink_bottom_px'], report['safe_bottom_px'])
+        self.assertGreaterEqual(report['ink_bottom_px'], 600)
+
+    def test_reviewed_static_artwork_can_keep_original_lettering_uncovered(self):
+        args = cover.build_parser().parse_args([
+            "--name", "test", "--title", "Falling", "--subtitle", "田柾国 Jung Kook 单曲",
+        ])
+        args.compact_credits = args.exact_subtitle = args.repair_credit_layout = True
+        args.credit_bottom_fraction = .25
+        args.credit_center_offset = 50
+        args.credit_protected_boxes = [(336, 306, 760, 470)]
+        with patch.object(cover, "layout_faces", return_value=[]), \
+                patch.object(cover, "draw_text_tracked") as draw:
+            cover.compose(Image.new("RGB", (1440, 1080)), args)
+        self.assertEqual([call.args[1] for call in draw.call_args_list], [770, 770])
+        self.assertEqual(args.credit_layout_review['protected_overlap'], 0)
+        self.assertTrue(all(0 <= rect[1] < rect[3] < 306 for rect in args.credit_layout_review['ink_rects']))
 
     def test_long_medley_lead_keeps_its_own_width(self):
         title = "Does Anybody Really Know What Time It Is?"

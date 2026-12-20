@@ -55,7 +55,7 @@ def encode_job(policy, source, w, cache, directory, parallel=True):
   manifest.update(engine='Apple 单渠道流式插帧与合成编码',pipeline='stream',intermediate_video=False)
   pending_outputs=encode(policy,source,w,cache,selected[0],probe,FF,status)
   status('确认所选平台成品规格')
-  finish_outputs(w,policy,manifest,pending_outputs,False)
+  finish_outputs(w,policy,manifest,pending_outputs,False,source=source)
   return
  local=cache/'native50.mkv'
  native=local;master=cache/'master60.mkv';master_meta=cache/'master-manifest.json'
@@ -119,7 +119,7 @@ def encode_job(policy, source, w, cache, directory, parallel=True):
  if original:
   master_meta.unlink(missing_ok=True);native.unlink(missing_ok=True);master.unlink(missing_ok=True)
 
-def finish_outputs(w, policy, manifest, pending_outputs, parallel=True):
+def finish_outputs(w, policy, manifest, pending_outputs, parallel=True, source=None):
  from workflow.content_check import require_job
  require_job(policy,w)
  selected=render_platforms(policy.get('delivery_platforms'))
@@ -136,6 +136,9 @@ def finish_outputs(w, policy, manifest, pending_outputs, parallel=True):
    check_hires(p)
    from workflow.media import check_no_letterbox
    check_no_letterbox(p,duration)
+   if source is not None:
+    from workflow.media import check_no_freeze
+    check_no_freeze(p,source,policy['slice'][0],duration)
   assert (v['width'],v['height'],v['avg_frame_rate'],v['codec_name'])==(*size,'60/1','hevc')
   assert abs(float(v['duration'])-duration)<.035 and abs(float(a['duration'])-duration)<.04
   checks.append({'platform':platform,'specifications':'passed','audio_codec':a['codec_name'],'frames':v['nb_frames']})

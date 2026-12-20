@@ -3,15 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>演唱会</title>
+  <title>Adele</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
-  <link rel="stylesheet" href="style.css?v=music-tab">
+  <link rel="stylesheet" href="style.css?v=three-tier-v32">
 </head>
 <body>
   <header class="flow-header">
     <div class="flow-tabs" role="tablist" aria-label="流程">
       <button type="button" id="selection-tab" role="tab" aria-controls="selection-flow" aria-selected="false" tabindex="-1" data-flow="selection">选品流</button>
+      <button type="button" id="discovery-tab" role="tab" aria-controls="discovery-flow" aria-selected="false" tabindex="-1" data-flow="discovery">新品发现流</button>
+      <button type="button" id="billboard-tab" role="tab" aria-controls="billboard-flow" aria-selected="false" tabindex="-1" data-flow="billboard">公告牌追踪</button>
       <button type="button" id="workflow-tab" role="tab" aria-controls="app" aria-selected="true" data-flow="workflow">工作流</button>
+      <button type="button" id="series-tab" role="tab" aria-controls="series-flow" aria-selected="false" tabindex="-1" data-flow="series">系列专题</button>
       <button type="button" id="cover-ab-tab" role="tab" aria-controls="cover-ab-flow" aria-selected="false" tabindex="-1" data-flow="cover-ab">封面选帧优化</button>
       <button type="button" id="music-tab" role="tab" aria-controls="music-flow" aria-selected="false" tabindex="-1" data-flow="music">歌曲创作</button>
     </div>
@@ -19,45 +22,73 @@
   <section id="selection-flow" class="selection-flow" role="tabpanel" aria-labelledby="selection-tab" hidden>
     <div class="empty">选品流内容待添加</div>
   </section>
+  <section id="discovery-flow" class="discovery-flow" role="tabpanel" aria-labelledby="discovery-tab" hidden>
+    <div class="empty">打开后加载新品发现流</div>
+  </section>
+  <section id="billboard-flow" class="billboard-flow" role="tabpanel" aria-labelledby="billboard-tab" hidden>
+    <div class="empty">打开后加载公告牌追踪</div>
+  </section>
   <section id="cover-ab-flow" class="cover-ab-flow" role="tabpanel" aria-labelledby="cover-ab-tab" hidden>
     <div class="empty">打开后加载对比</div>
   </section>
-  <section id="music-flow" class="music-flow" role="tabpanel" aria-labelledby="music-tab" hidden>
-    <iframe title="太原市歌 · 歌曲创作" data-src="http://127.0.0.1:8765/songs/taiyuan_city_song/" allow="clipboard-write"></iframe>
+  <section id="series-flow" class="series-flow" role="tabpanel" aria-labelledby="series-tab" hidden>
+    <div class="empty">打开后加载系列专题</div>
   </section>
-  <div class="app" id="app" role="tabpanel" aria-labelledby="workflow-tab">
-    <aside class="sidebar" id="sidebar">
-      <section class="concert-nav" aria-label="演唱会或歌手">
-      <div class="seg library-tabs" role="tablist" aria-label="曲库分类">
-        <button type="button" role="tab" data-library="concert" aria-controls="concerts">演唱会</button>
-        <button type="button" role="tab" data-library="single" aria-controls="concerts">歌手单曲</button>
-      </div>
-      <input id="song-search" type="search" placeholder="搜索歌名" aria-label="搜索歌名" autocomplete="off">
-      <label class="library-sort-label" for="library-sort">排序
-        <select id="library-sort" aria-label="列表排序">
-          <option value="default">默认顺序</option>
-          <option value="published_at">歌曲发布时间 ↓</option>
-          <option value="added_at">进入列表时间 ↓</option>
-        </select>
-      </label>
-      <nav class="nav" id="concerts" aria-label="演唱会或歌手"></nav>
+  <section id="music-flow" class="music-flow" role="tabpanel" aria-labelledby="music-tab" hidden>
+    <iframe title="太原市歌 · 歌曲创作" data-src="/songs/taiyuan_city_song/" allow="clipboard-write"></iframe>
+  </section>
+  <div class="app three-tier" id="app" role="tabpanel" aria-labelledby="workflow-tab">
+    <aside class="sidebar sidebar-three-tier" id="sidebar">
+      <section class="tier-col tier-artists" aria-label="歌手与组合">
+        <div class="tier-search-bar">
+          <input id="song-search" type="search" placeholder="搜索歌手 / 场次 / 歌名" aria-label="搜索歌手、场次或歌名" autocomplete="off">
+        </div>
+        <div class="star-filter-bar" role="tablist" aria-label="艺人星级筛选">
+          <button type="button" role="tab" data-star-filter="all" aria-selected="true">全部</button>
+          <button type="button" role="tab" data-star-filter="3" aria-selected="false" title="3星 · 全球顶流">★★★</button>
+          <button type="button" role="tab" data-star-filter="2" aria-selected="false" title="2星 · 国际一线">★★</button>
+          <button type="button" role="tab" data-star-filter="1" aria-selected="false" title="1星 · 新锐与垂类">★</button>
+        </div>
+        <nav class="tier-list" id="tier-artists" aria-label="歌手列表"></nav>
       </section>
-      <section class="song-nav" aria-label="歌曲">
-      <ul class="jobs" id="songs"></ul>
+      <section class="tier-col tier-collections" aria-label="演唱会与精选">
+        <div class="tier-col-head">
+          <span class="tier-col-title" id="tier-collections-title">场次</span>
+          <button type="button" id="toggle-tiers" class="tier-collapse-btn" title="收起前两级专注工作区（快捷键 [）" aria-label="收起前两级">«</button>
+        </div>
+        <nav class="tier-list" id="tier-collections" aria-label="场次列表"></nav>
+      </section>
+      <section class="tier-col tier-songs" aria-label="歌曲">
+        <div class="tier-col-head">
+          <span class="tier-col-title" id="tier-songs-title">歌曲</span>
+          <label class="tier-sort-wrap" id="library-sort-wrap" for="library-sort" hidden>
+            <select id="library-sort" aria-label="MV与精选排序">
+              <option value="default">默认</option>
+              <option value="published_at">发布时间 ↓</option>
+              <option value="added_at">入库时间 ↓</option>
+            </select>
+          </label>
+        </div>
+        <ul class="jobs" id="songs"></ul>
       </section>
     </aside>
     <main class="main">
       <header class="topbar">
         <button class="menu" id="menu" title="展开侧边栏" aria-label="展开侧边栏">☰</button>
+        <div class="tier-breadcrumb" id="tier-breadcrumb" aria-label="当前位置"></div>
       </header>
       <section id="view"><div class="empty" role="status">正在加载审核资料…</div></section>
     </main>
   </div>
   <script src="subs.js?v=speech-period"></script>
   <script src="portrait-browser.js?v=caption-band-spacing"></script>
-  <script src="app.js?v=music-tab"></script>
+  <script src="nav-tree.js?v=three-tier-v3"></script>
+  <script src="app.js?v=three-tier-v3"></script>
   <script src="selection-captions.js?v=20261121-file-timing"></script>
   <script src="selection-flow.js?v=status-progressive-v2"></script>
-  <script src="cover-ab.js?v=names"></script>
+  <script src="discovery-flow.js?v=1"></script>
+  <script src="billboard-flow.js?v=1"></script>
+  <script src="series-flow.js?v=31"></script>
+  <script src="cover-ab.js?v=cover-qc-261209"></script>
 </body>
 </html>

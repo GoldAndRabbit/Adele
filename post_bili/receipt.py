@@ -49,21 +49,35 @@ def current_receipt(song):
 
 
 def save_new_receipt(song, receipt):
-    """Save an acknowledged submission and hand its identity to the rating queue."""
+    """Save an acknowledged submission, IMMEDIATELY join its Bilibili collection as Step #1,
+    and then hand its identity to the interactive danmaku queue."""
     from post_bili.rating_danmaku_queue import enqueue, wake
 
+    # Step 0: Persist the real Bilibili receipt first so it can never be lost.
+    write_json(Path(song) / "post/publish.json", receipt)
+
+    # Step 1 (mandatory first post-receipt step): Join Bilibili collection immediately!
+    # (Skip during isolated unit tests with synthetic/non-workspace song paths.)
+    try:
+        song_res = Path(song).resolve()
+        if receipt.get("aid") and not str(song_res).startswith(("/tmp", "/private/tmp", "/var/folders")):
+            from post_bili.rebuild_collections import assign_receipt_to_collection
+            assign_receipt_to_collection(song_res, receipt)
+    except Exception as exc:
+        print(f"即时加入合集异常（已入待补队）：{exc}", flush=True)
+
+    # Step 2: Hand off to interactive danmaku / pinned comment queue.
     queued = False
     try:
-        enqueue(receipt)
+        enqueue(receipt, song=song)
         queued = True
     except (OSError, ValueError):
-        print("评分弹幕入队失败，投稿回执继续保存", flush=True)
-    write_json(Path(song) / "post/publish.json", receipt)
+        print("互动弹幕入队失败，投稿回执继续保存", flush=True)
     if queued:
         try:
             wake()
         except OSError:
-            print("评分弹幕任务已保存，后台执行器启动失败", flush=True)
+            print("互动弹幕任务已保存，后台执行器启动失败", flush=True)
 
 
 def archive_stale_receipt(song):

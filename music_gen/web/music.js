@@ -1,14 +1,54 @@
 (()=>{
 const $=id=>document.getElementById(id), make=(tag,cls,text)=>{const n=document.createElement(tag);n.className=cls||'';if(text)n.textContent=text;return n};
-const labels={'Intro':'前奏','Verse':'主歌','Verse 1':'主歌一','Verse 2':'主歌二','Verse 3':'主歌三','Pre-Chorus':'推进','Chorus':'第一次高潮','Chorus 2':'第二次高潮','Verse 4':'主歌四','Instrumental Interlude':'器乐过渡','Bridge':'桥段','Build':'蓄力','Final Chorus':'最后高潮','Outro':'尾声'};
-const root=$('songView');root.innerHTML=`<div class="studio-grid"><section class="song-nav studio-pane" aria-label="歌曲"><div class="pane-label">歌曲</div><div id="songList"></div></section><section class="version-nav studio-pane"><div class="pane-label">版本 <span id="versionCount"></span></div><div id="versionList"></div></section><section class="control-pane studio-pane"><div class="now-heading"><span class="overline">歌曲创作 / 本地试听</span><h1 id="nowVersion"></h1><button type="button" class="copy-btn" id="copyVersionName" disabled>复制歌名和版本号</button><a id="audioDownload" download hidden>下载音频</a></div><audio id="studioAudio" preload="auto"></audio><div class="transport"><button id="backTen" aria-label="后退10秒">−10s</button><button id="playSong" aria-label="播放" class="primary-play">▶ 播放</button><button id="forwardTen" aria-label="前进10秒">+10s</button><select id="playRate" aria-label="播放速度"><option value="0.8">0.8×</option><option value="1" selected>1×</option><option value="1.2">1.2×</option></select></div><input id="seekSong" type="range" min="0" max="100" step="0.1" value="0" aria-label="播放进度"><div class="time-line"><span id="elapsed">0:00</span><span id="audioState" role="status"></span><span id="total">—</span></div><div class="creation-tabs" role="tablist" aria-label="创作内容">
-<button id="materialsTab" role="tab" aria-controls="materialPanel">素材</button>
+const root=$('songView');root.innerHTML=`<div class="studio-grid"><section class="song-nav studio-pane" aria-label="歌曲"><div class="pane-label">歌曲</div><div id="songList"></div></section><section class="version-nav studio-pane"><div class="pane-label">版本 <span id="versionCount"></span></div><div id="versionList"></div></section><section class="control-pane studio-pane"><div class="now-heading"><span class="overline">歌曲创作 / 本地试听</span><h1 id="nowVersion"></h1><button type="button" class="copy-btn" id="copyVersionName" disabled>复制歌名和版本号</button><a id="sunoListen" hidden target="_blank" rel="noopener noreferrer">在 Suno 试听</a><a id="audioDownload" download hidden>下载音频</a></div><audio id="studioAudio" preload="auto"></audio><div class="transport"><button id="backTen" aria-label="后退10秒">−10s</button><button id="playSong" aria-label="播放" class="primary-play">▶ 播放</button><button id="forwardTen" aria-label="前进10秒">+10s</button><select id="playRate" aria-label="播放速度"><option value="0.8">0.8×</option><option value="1" selected>1×</option><option value="1.2">1.2×</option></select></div><input id="seekSong" type="range" min="0" max="100" step="0.1" value="0" aria-label="播放进度"><div class="time-line"><span id="elapsed">0:00</span><span id="audioState" role="status"></span><span id="total">—</span></div><section id="videoPreview" aria-label="字幕预览" hidden><h2>字幕预览 <small id="previewRecording"></small></h2><video controls playsinline preload="metadata" aria-label="歌曲字幕视频"></video></section><div id="draftHint"></div></section><section class="writing-notes studio-pane"><div class="notes-heading"><h2>歌词设计</h2><span id="designVersion"></span><button id="editLyrics" type="button" aria-controls="editText" aria-expanded="false" disabled>开启人工编辑</button><button id="previewSubmission" type="button" aria-pressed="false" disabled>预览提交歌词</button><button id="saveEdit" type="button" hidden disabled>保存编辑版本</button><button id="cancelEdit" type="button" hidden>取消编辑</button><button id="sunoConnect" type="button">连接 Suno</button><button id="submitMusic" type="button" disabled>提交 Suno 音乐创作</button></div><p id="submitMusicStatus" role="status" hidden></p><button id="unlockMusic" type="button" hidden>解锁试听</button><div id="editText" hidden><textarea id="editLeft" aria-label="编辑左列歌词"></textarea><textarea id="editRight" aria-label="编辑右列歌词"></textarea></div><div id="rhymeNotes"></div><section id="storyOutline" hidden><h2>整体结构设计</h2><p></p></section></section><section class="creation-pane studio-pane"><div class="creation-tabs" role="tablist" aria-label="创作内容">
+<button id="boardTab" role="tab" aria-controls="videoBoard">视频分镜</button>
+<button id="clipsTab" role="tab" aria-controls="clipsPanel">视频片段</button>
+<button id="charactersTab" role="tab" aria-controls="characterPanel">人物设定</button>
+<button id="scenesTab" role="tab" aria-controls="scenePanel">场景设定</button>
 <button id="styleTab" role="tab" aria-controls="generationArea">风格创作</button>
 <button id="storyTab" role="tab" aria-controls="storyView">故事底稿</button>
-</div><section id="generationArea"></section><div id="draftHint"></div></section><section class="writing-notes studio-pane"><div class="notes-heading"><h2>歌词设计</h2><span id="designVersion"></span><button id="editLyrics" type="button" aria-controls="editText" aria-expanded="false" disabled>开启人工编辑</button><button id="showOriginalLyrics" type="button" disabled>显示原有歌词</button><button id="saveEdit" type="button" hidden disabled>保存编辑版本</button><button id="cancelEdit" type="button" hidden>取消编辑</button><button id="sunoConnect" type="button">连接 Suno</button><button id="submitMusic" type="button" disabled>提交 Suno 音乐创作</button></div><p id="submitMusicStatus" role="status" hidden></p><button id="unlockMusic" type="button" hidden>解锁试听</button><div id="editText" hidden><textarea id="editLeft" aria-label="编辑左列歌词"></textarea><textarea id="editRight" aria-label="编辑右列歌词"></textarea></div><div id="rhymeNotes"></div><section id="storyOutline" hidden><h2>整体结构设计</h2><p></p></section></section><section class="lyrics-pane studio-pane"><div class="lyrics-top"><div><strong>完整歌词</strong><small id="syncState">估算同步 · 非逐句精确对齐</small></div><div class="subtitle-actions"><button id="makeSubtitles" type="button" disabled>生成实时字幕</button><button id="followLyrics" aria-pressed="true">跟随播放</button></div></div><div class="sync-controls"><span>歌词偏移</span><button id="earlierLyrics" aria-label="歌词提前一秒">−1s</button><output id="syncOffset">0s</output><button id="laterLyrics" aria-label="歌词延后一秒">+1s</button><button id="resetSync">归零</button></div><div id="liveLyrics" tabindex="0" aria-label="随播放滚动的完整歌词"></div></section></div>`;
+<button id="materialsTab" role="tab" aria-controls="materialPanel">素材</button></div><section id="generationArea"></section><section id="clipsPanel" hidden></section><section id="scenePanel" hidden></section><section id="characterPanel" hidden></section><section id="videoBoard" hidden><div id="boardContent"></div></section></section></div>`;
 $('generationArea').before($('materialPanel'));
 $('generationArea').after($('storyView'));
 const creationTabs = [...root.querySelectorAll('.creation-tabs button')];
+async function showVideoClips() {
+  const panel = $('clipsPanel');
+  try {
+    const response = await fetch('api/video-clips', {cache:'no-store'});
+    if (!response.ok) throw new Error();
+    const groups = await response.json();
+    const content = document.createDocumentFragment();
+    for (const group of groups) {
+      const heading = document.createElement('h3');
+      heading.textContent = group.version + ' · ' + group.clips.length + ' 个片段';
+      const grid = document.createElement('div');
+      grid.className = 'clip-gallery';
+      for (const clip of group.clips) {
+        const figure = document.createElement('figure');
+        const caption = document.createElement('figcaption');
+        caption.textContent = clip.title;
+        const player = document.createElement('video');
+        player.controls = true;
+        player.playsInline = true;
+        player.preload = 'none';
+        player.poster = clip.poster;
+        player.src = clip.src;
+        player.setAttribute('aria-label', clip.title);
+        player.onplay = () => {
+          for (const media of root.querySelectorAll('audio, video')) {
+            if (media !== player) media.pause();
+          }
+        };
+        figure.append(player, caption);
+        grid.append(figure);
+      }
+      content.append(heading, grid);
+    }
+    panel.replaceChildren(groups.length ? content : '还没有生成的视频片段。');
+  } catch {
+    panel.textContent = '视频片段加载失败，请重新打开这个标签。';
+  }
+}
 function showCreationTab(selected) {
   for (const tab of creationTabs) {
     const panel = $(tab.getAttribute('aria-controls'));
@@ -18,7 +58,10 @@ function showCreationTab(selected) {
     tab.setAttribute('aria-selected', String(tab === selected));
     tab.tabIndex = tab === selected ? 0 : -1;
   }
+  if (selected.id === 'clipsTab') showVideoClips();
+  else $('clipsPanel').querySelectorAll('video').forEach(player => player.pause());
   if (selected.id === 'materialsTab') $('materialPanel').dispatchEvent(new Event('showmaterials'));
+  if (['boardTab', 'charactersTab', 'scenesTab'].includes(selected.id)) $('videoBoard').dispatchEvent(new Event('showboard'));
   if (selected.id === 'storyTab') $('storyView').dispatchEvent(new Event('showstory'));
 }
 creationTabs.forEach((tab, index) => {
@@ -32,9 +75,21 @@ creationTabs.forEach((tab, index) => {
     creationTabs[next].focus();
   };
 });
-showCreationTab($('styleTab'));
-let library=[],song=null,version=null,lines=[],active=-1,offset=0,follow=true;
+showCreationTab($('boardTab'));
+let library=[],song=null,version=null;
 const editPrefix = SONG.storage + '-lyric-edits:';
+// 人工编辑的歌词稿存到后端 lyric-edits.json；旧版存在 localStorage 的稿子载入时自动迁移。
+async function uploadLyricEdit(edit) {
+  const response = await fetch('api/lyric-edits', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(edit)});
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || ('HTTP ' + response.status));
+}
+// 版本号 yymmddhhmmss（北京时间），一分钟内多次保存也不重号。
+function versionStamp(date) {
+  const parts = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Shanghai', year:'2-digit',month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(date);
+  const fields = Object.fromEntries(parts.map(part => [part.type,part.value]));
+  return ['year','month','day','hour','minute','second'].map(key => fields[key]).join('');
+}
 const unsavedLyrics = new Map();
 const lyricInputs = [$('editLeft'), $('editRight')];
 const editedLyrics = () => {
@@ -64,7 +119,7 @@ function showLyricEditor(editing) {
   $('rhymeNotes').hidden = editing;
   $('editLyrics').disabled = editing;
   $('editLyrics').setAttribute('aria-expanded', String(editing));
-  $('showOriginalLyrics').disabled = !editing && originalLyricsVersion() === version;
+  $('previewSubmission').disabled = editing || !version.lyrics.trim();
   $('saveEdit').hidden = !editing;
   $('cancelEdit').hidden = !editing;
   $('submitMusic').disabled = musicJobActive || editing || !version.lyrics.trim();
@@ -88,29 +143,42 @@ for (const input of lyricInputs) input.oninput = () => {
   unsavedLyrics.set(version.id, lyricInputs.map(input => input.value));
   checkLyricChanges();
 };
-$('showOriginalLyrics').onclick = () => {
-  const original = originalLyricsVersion();
-  if (original === version) showLyricEditor(false);
-  else pickVersion(original);
+// 预览与提交走后端同一份清理规则：去掉押韵/拼音批注，只留纯歌词和段落标签。
+async function submissionLyrics(lyrics) {
+  return (await api('api/suno/lyrics-preview', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({lyrics})})).lyrics;
+}
+function showSubmissionPreview(text) {
+  const button = $('previewSubmission');
+  button.setAttribute('aria-pressed', String(text !== null));
+  button.textContent = text === null ? '预览提交歌词' : '返回歌词设计';
+  if (text === null) return showWritingNotes(version);
+  $('rhymeNotes').replaceChildren(make('pre', 'submission-preview', text));
+}
+$('previewSubmission').onclick = async () => {
+  if ($('previewSubmission').getAttribute('aria-pressed') === 'true') return showSubmissionPreview(null);
+  try {
+    showSubmissionPreview(await submissionLyrics(version.lyrics));
+  } catch (error) {
+    showMusicStatus('预览失败：' + error.message);
+  }
 };
 $('cancelEdit').onclick = () => {
   unsavedLyrics.delete(version.id);
   showLyricEditor(false);
   $('editLyrics').focus();
 };
-$('saveEdit').onclick = () => {
+$('saveEdit').onclick = async () => {
   const now = new Date();
-  const parts = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Shanghai', year:'2-digit',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(now);
-  const fields = Object.fromEntries(parts.map(part => [part.type,part.value]));
-  const stamp = ['year','month','day','hour','minute'].map(key => fields[key]).join('');
+  const stamp = versionStamp(now);
   const id = 'edit-' + crypto.randomUUID();
   const edit = {id, version_stamp:stamp, created:now.getTime(), label:'人工编辑', parent:version.id,
     lyrics:editedLyrics().trim(), generation:{...version.generation}, story_outline:version.story_outline};
   delete edit.generation.lyrics;
   try {
-    localStorage.setItem(editPrefix + id, JSON.stringify({name:song.name, version:edit}));
-  } catch {
-    alert('保存失败，请检查浏览器存储空间。');
+    await uploadLyricEdit({name:song.name, version:edit});
+  } catch (error) {
+    alert('保存失败：' + error.message);
     return;
   }
   unsavedLyrics.delete(version.id);
@@ -119,6 +187,8 @@ $('saveEdit').onclick = () => {
 };
 const jobKey = SONG.storage + '-active-suno-job';
 let musicJobActive = false;
+// 生成完但等授权下载额度时，提示要一直留着，切换版本也不隐藏。
+let musicJobNeedsAction = false;
 
 async function api(path, options) {
   const response = await fetch(path, {...options, cache:'no-store'});
@@ -158,10 +228,26 @@ document.addEventListener('visibilitychange', () => {
 });
 refreshSunoStatus();
 
-function showMusicStatus(message) {
+function showMusicStatus(message, percent) {
   const status = $('submitMusicStatus');
   status.hidden = false;
-  status.textContent = message;
+  if (percent === undefined) {
+    status.textContent = message;
+    return;
+  }
+  const bar = make('progress', 'music-progress');
+  bar.max = 100;
+  bar.value = percent;
+  status.replaceChildren(bar, make('span', '', message));
+}
+// 后端按 Suno 返回的录音状态给出阶段进度；生成中 Suno 可能一次等很久才回状态，
+// 这段时间按已用时间（一般约 3 分钟）缓慢推进，最多到 80%，等真实状态更新。
+function musicProgress(job) {
+  const {percent = 5, stage = '正在向 Suno 提交创作'} = job.progress || {};
+  const elapsed = job.created ? Math.max(0, (Date.now() - job.created) / 1000) : 0;
+  const estimate = job.status === 'generating' ? Math.min(80, 15 + elapsed / 180 * 65) : 0;
+  const shown = Math.round(Math.max(percent, estimate));
+  return [stage + ' · ' + shown + '% · 已用 ' + fmt(elapsed), shown];
 }
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -173,16 +259,18 @@ async function followMusicJob(id) {
       const job = await api('api/suno/jobs/' + id);
       if (job.status === 'error') {
         save(jobKey, '');
-        throw new Error(job.message);
+        throw new Error('❌ ' + job.message);
       }
       if (job.status === 'needs_download') {
         const unlock = $('unlockMusic');
-        showMusicStatus('Suno 已生成录音，接入播放器需使用 ' + job.download_count + ' 个下载额度。');
+        musicJobNeedsAction = true;
+        showMusicStatus('✅ Suno 已生成完成。接入本地播放器需使用 ' + job.download_count + ' 个下载额度，点下方按钮确认。', 90);
         unlock.textContent = '同意使用额度并接入';
         unlock.hidden = false;
         unlock.disabled = false;
         unlock.onclick = async () => {
           unlock.disabled = true;
+          musicJobNeedsAction = false;
           try {
             await api('api/suno/jobs/' + id + '/unlock', {method:'POST'});
             unlock.hidden = true;
@@ -207,11 +295,11 @@ async function followMusicJob(id) {
         }
         save(jobKey, '');
         showMusicStatus(job.recordings.length === job.total
-          ? '两首录音已加入播放器。'
-          : '已加入生成成功的录音，另一首未生成成功。');
+          ? '✅ 生成完成。选择版本即可试听。'
+          : '生成完成，已加入可试听的录音。', 100);
         return;
       }
-      showMusicStatus(job.status === 'queued' ? '正在向 Suno 提交创作…' : 'Suno 正在生成 A、B 两版…');
+      showMusicStatus(...musicProgress(job));
       await wait(3500);
     }
   } catch (error) {
@@ -446,40 +534,6 @@ function showWritingNotes(v) {
   columns.append(notes);
   $('rhymeNotes').replaceChildren(columns);
 }
-const subtitleJobs = new Set();
-function subtitleClip(v) {
-  return /^https:\/\/suno\.com\/song\/([\da-f-]{36})$/i.exec(v?.url || '')?.[1];
-}
-function subtitleAvailability() {
-  $('makeSubtitles').disabled = !version?.src || !subtitleClip(version) ||
-    !version.lyrics.trim() || audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA ||
-    !!audio.error || subtitleJobs.has(version.id);
-}
-audio.addEventListener('canplay', subtitleAvailability);
-audio.addEventListener('error', subtitleAvailability);
-$('makeSubtitles').onclick = async () => {
-  const selected = version;
-  subtitleJobs.add(selected.id);
-  subtitleAvailability();
-  $('syncState').textContent = '正在生成歌词时间轴…';
-  try {
-    let result;
-    for (let attempt = 0; attempt < 72; attempt++) {
-      result = await api('api/suno/subtitles/' + subtitleClip(selected), {method:'POST'});
-      if (result.status === 'complete') break;
-      await wait(5000);
-    }
-    if (!result.timings) throw new Error('Suno 仍在处理歌词，请稍后重试。');
-    selected.timings = result.timings;
-    if (version === selected) { timing(); update(true); }
-  } catch (error) {
-    if (version === selected) $('syncState').textContent = error.message;
-  } finally {
-    subtitleJobs.delete(selected.id);
-    subtitleAvailability();
-  }
-};
-
 function recordingVersion(track, outline) {
   return {...track,id:track.url,label:track.title.split(' · ').slice(1).join(' · '),
     story_outline:track.story_outline || outline,lyrics:track.generation?.lyrics || '',
@@ -487,17 +541,118 @@ function recordingVersion(track, outline) {
 }
 const compareVersions = (a,b) => (b.version_stamp || '').localeCompare(a.version_stamp || '')
   || (b.created || 0) - (a.created || 0);
-function pickVersion(v){version=v;$('makeSubtitles').disabled=true;if(!musicJobActive)$('submitMusicStatus').hidden=true;showLyricEditor(false);$('designVersion').textContent='当前版本 '+(v.displayVersion || v.version_stamp || v.label);showWritingNotes(v);copyVersionName.disabled=false;copyVersionName.textContent='复制歌名和版本号';audio.pause();active=-1;offset=Number(read('audio-lyric-offset:'+v.id))||0;$('syncOffset').textContent=offset+'s';$('nowVersion').textContent=v.displayVersion || v.version_stamp || v.label;document.querySelectorAll('#versionList button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.version===v.id)));$('generationArea').replaceChildren(paramPanel(v.generation));$('draftHint').textContent=v.src?'':'尚无音频；可在右侧查看这版完整歌词。';audio.removeAttribute('src');if(v.src)audio.src=v.src;audio.load();subtitleAvailability();audio.playbackRate=Number($('playRate').value);$('playSong').disabled=!v.src;$('seekSong').disabled=!v.src;$('backTen').disabled=!v.src;$('forwardTen').disabled=!v.src;$('audioDownload').hidden=!v.src;$('audioDownload').href=v.src||'';$('audioState').textContent=v.src?'载入音频…':'歌词草稿';$('total').textContent='—';$('elapsed').textContent='0:00';$('seekSong').value=0;$('liveLyrics').replaceChildren();lines=[];let section='主歌';for(const raw of (v.lyrics||'').split('\n')){const text=raw.trim();if(!text||text==='[End]')continue;if(text.startsWith('[')){section=labels[text.slice(1,-1)]||text.slice(1,-1);$('liveLyrics').append(make('h3','lyric-section',section));continue}const row=make('button','lyric-line',text);row.disabled=!v.src;row.dataset.line=lines.length;const line={text,section,node:row,start:0};row.onclick=()=>{if(Number.isFinite(audio.duration)){audio.currentTime=Math.max(0,Math.min(audio.duration,line.start+offset));update(true)}};lines.push(line);$('liveLyrics').append(row)}$('liveLyrics').scrollTop=0;timing();if(!v.src)$('syncState').textContent='歌词候选 · 尚无音频';save(SONG.storage+'-selected-version',v.id)}
-function timing(){const ts=version.timings||[];for(let i=0;i<lines.length;i++){lines[i].start=ts[i]?.start??Infinity;lines[i].end=ts[i]?.end??Infinity;lines[i].node.disabled=!Number.isFinite(lines[i].start);lines[i].node.title=Number.isFinite(lines[i].start)?'跳转到 '+fmt(lines[i].start):'本句尚未可靠定位'}$('syncState').textContent=ts.length?'音频识别时间轴 · 自动对齐待复核':'暂无音频时间轴 · 已停用估算滚动';}
-function update(force=false){$('elapsed').textContent=fmt(audio.currentTime);$('seekSong').value=audio.currentTime||0;const t=audio.currentTime-offset;let next=-1;for(let i=0;i<lines.length;i++){if(lines[i].start<=t+0.02&&t<lines[i].end)next=i}if(next!==active||force){if(lines[active]){lines[active].node.classList.remove('current');lines[active].node.removeAttribute('aria-current')}active=next;if(lines[active]){const n=lines[active].node;n.classList.add('current');n.setAttribute('aria-current','true');if(follow){const panel=$('liveLyrics');const top=n.getBoundingClientRect().top-panel.getBoundingClientRect().top+panel.scrollTop-panel.clientHeight*.35;panel.scrollTo({top:Math.max(0,top),behavior:force?'auto':'smooth'})}}}}
-audio.onloadedmetadata=()=>{$('total').textContent=fmt(Math.round(audio.duration));$('seekSong').max=audio.duration;$('audioState').textContent=version.src.startsWith('api/')?'Suno 音频':'本地音频';timing();update()};audio.ontimeupdate=()=>update();audio.onplay=()=>{$('playSong').textContent='Ⅱ 暂停';$('playSong').setAttribute('aria-label','暂停')};audio.onpause=()=>{$('playSong').textContent='▶ 播放';$('playSong').setAttribute('aria-label','播放')};audio.onended=()=>{$('audioState').textContent='播放结束';update()};audio.onerror=()=>{if(version?.src)$('audioState').textContent='音频读取失败，请重试'};
-$('playSong').onclick=async()=>{if(audio.paused){try{await audio.play()}catch{$('audioState').textContent='播放失败，请重试'}}else audio.pause()};$('seekSong').oninput=()=>{audio.currentTime=Number($('seekSong').value);update(true)};$('backTen').onclick=()=>{audio.currentTime=Math.max(0,audio.currentTime-10);update(true)};$('forwardTen').onclick=()=>{if(Number.isFinite(audio.duration)){audio.currentTime=Math.min(audio.duration,audio.currentTime+10);update(true)}};$('playRate').onchange=()=>audio.playbackRate=Number($('playRate').value);
-$('followLyrics').onclick=()=>{follow=!follow;$('followLyrics').setAttribute('aria-pressed',String(follow));$('followLyrics').textContent=follow?'跟随播放':'自由浏览';if(follow)update(true)};function shift(n){offset=n;$('syncOffset').textContent=(offset>0?'+':'')+offset+'s';save('audio-lyric-offset:'+version.id,offset);update(true)}$('earlierLyrics').onclick=()=>shift(offset-1);$('laterLyrics').onclick=()=>shift(offset+1);$('resetSync').onclick=()=>shift(0);
-Promise.all([fetch('recordings.json',{cache:'no-store'}).then(r=>r.json()),fetch('songs.json',{cache:'no-store'}).then(r=>r.json())]).then(([tracks,drafts])=>{const outlines=new Map(drafts.map(d=>[d.id,d.story_outline]));const used=new Set();function add(name,v){if(SONG.hidden_songs?.includes(name))return;let s=library.find(x=>x.name===name);if(!s){s={name,versions:[]};library.push(s)}s.versions.push(v)}for(const t of tracks){const name=t.title.split(' · ')[0];add(name,recordingVersion(t,outlines.get(t.draft)));if(t.draft)used.add(t.draft)}for(const d of drafts){if(used.has(d.id))continue;const parts=d.title.split('·');const name=parts[parts.length-1];add(name,{id:d.id,base_version:d.base_version,story_outline:d.story_outline,version_stamp:d.version_stamp,label:d.label||parts.find(p=>p.startsWith('版本'))+' · 歌词稿',lyrics:d.lyrics,generation:d.generation && {...d.generation,lyrics:d.lyrics}})}for (const key of Object.keys(localStorage).filter(key => key.startsWith(editPrefix))) {
-    try {
-      const edit = JSON.parse(localStorage.getItem(key));
-      add(edit.name,edit.version);
-    } catch { continue; }
+const previewPanel = $('videoPreview');
+const previewPlayer = previewPanel.querySelector('video');
+previewPlayer.addEventListener('play', () => audio.pause());
+audio.addEventListener('play', () => previewPlayer.pause());
+function pickVersion(v) {
+  const preview = v.video_preview ? v : song.versions.find(item => item.video_preview);
+  previewPlayer.pause();
+  previewPanel.hidden = !preview;
+  $('previewRecording').textContent = preview?.displayVersion || preview?.version_stamp || '';
+  if (previewPlayer.getAttribute('src') !== (preview?.video_preview || null)) {
+    if (preview) previewPlayer.src = preview.video_preview;
+    else previewPlayer.removeAttribute('src');
+    previewPlayer.load();
+  }
+  version = v;
+  $('previewSubmission').setAttribute('aria-pressed', 'false');
+  $('previewSubmission').textContent = '预览提交歌词';
+  if (!musicJobActive && !musicJobNeedsAction) $('submitMusicStatus').hidden = true;
+  showLyricEditor(false);
+  const name = v.displayVersion || v.version_stamp || v.label;
+  $('designVersion').textContent = '当前版本 ' + name;
+  $('nowVersion').textContent = name;
+  showWritingNotes(v);
+  copyVersionName.disabled = false;
+  copyVersionName.textContent = '复制歌名和版本号';
+  document.querySelectorAll('#versionList button').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.version === v.id));
+  });
+  $('generationArea').replaceChildren(paramPanel(v.generation));
+  const listenUrl = /^https:\/\/suno\.com\/song\/[0-9a-f-]+$/i.test(v.url || '') ? v.url : '';
+  $('sunoListen').hidden = !listenUrl;
+  $('sunoListen').href = listenUrl;
+  $('draftHint').textContent = v.src || listenUrl ? '' : '歌词草稿，尚无音频。';
+
+  audio.pause();
+  if (v.src) audio.src = v.src;
+  else audio.removeAttribute('src');
+  audio.load();
+  audio.playbackRate = Number($('playRate').value);
+  for (const id of ['playSong', 'seekSong', 'backTen', 'forwardTen']) $(id).disabled = !v.src;
+  $('audioDownload').hidden = !v.src;
+  $('audioDownload').href = v.src || '';
+  $('audioState').textContent = v.src ? '载入音频…' : (listenUrl ? '可在 Suno 试听' : '歌词草稿');
+  $('total').textContent = '—';
+  $('elapsed').textContent = '0:00';
+  $('seekSong').value = 0;
+  save(SONG.storage + '-selected-version', v.id);
+}
+
+function updatePlayback() {
+  $('elapsed').textContent = fmt(audio.currentTime);
+  $('seekSong').value = audio.currentTime || 0;
+}
+
+audio.onloadedmetadata = () => {
+  $('total').textContent = fmt(Math.round(audio.duration));
+  $('seekSong').max = audio.duration;
+  $('audioState').textContent = version.src.startsWith('api/') ? 'Suno 音频' : '本地音频';
+  updatePlayback();
+};
+audio.ontimeupdate = updatePlayback;
+audio.onplay = () => {
+  $('playSong').textContent = 'Ⅱ 暂停';
+  $('playSong').setAttribute('aria-label', '暂停');
+};
+audio.onpause = () => {
+  $('playSong').textContent = '▶ 播放';
+  $('playSong').setAttribute('aria-label', '播放');
+};
+audio.onended = () => {
+  $('audioState').textContent = '播放结束';
+  updatePlayback();
+};
+audio.onerror = () => {
+  if (version?.src) $('audioState').textContent = '音频读取失败，请重试';
+};
+$('playSong').onclick = async () => {
+  if (audio.paused) {
+    try { await audio.play(); } catch { $('audioState').textContent = '播放失败，请重试'; }
+  } else {
+    audio.pause();
+  }
+};
+$('seekSong').oninput = () => {
+  audio.currentTime = Number($('seekSong').value);
+  updatePlayback();
+};
+$('backTen').onclick = () => {
+  audio.currentTime = Math.max(0, audio.currentTime - 10);
+  updatePlayback();
+};
+$('forwardTen').onclick = () => {
+  if (!Number.isFinite(audio.duration)) return;
+  audio.currentTime = Math.min(audio.duration, audio.currentTime + 10);
+  updatePlayback();
+};
+$('playRate').onchange = () => { audio.playbackRate = Number($('playRate').value); };
+
+Promise.all([fetch('recordings.json',{cache:'no-store'}).then(r=>r.json()),fetch('songs.json',{cache:'no-store'}).then(r=>r.json()),fetch('lyric-edits.json',{cache:'no-store'}).then(r=>r.ok?r.json():[])]).then(async([tracks,drafts,savedEdits])=>{const outlines=new Map(drafts.map(d=>[d.id,d.story_outline]));const used=new Set();function add(name,v){if(SONG.hidden_songs?.includes(name))return;let s=library.find(x=>x.name===name);if(!s){s={name,versions:[]};library.push(s)}s.versions.push(v)}for(const t of tracks){const name=t.title.split(' · ')[0];add(name,recordingVersion(t,outlines.get(t.draft)));if(t.draft)used.add(t.draft)}for(const d of drafts){if(used.has(d.id))continue;const parts=d.title.split('·');const name=parts[parts.length-1];add(name,{id:d.id,base_version:d.base_version,story_outline:d.story_outline,version_stamp:d.version_stamp,label:d.label||parts.find(p=>p.startsWith('版本'))+' · 歌词稿',lyrics:d.lyrics,generation:d.generation && {...d.generation,lyrics:d.lyrics}})}const savedIds = new Set(savedEdits.map(edit => edit.version.id));
+  for (const edit of savedEdits) add(edit.name, edit.version);
+  let localKeys = [];
+  try { localKeys = Object.keys(localStorage).filter(key => key.startsWith(editPrefix)); } catch {}
+  for (const key of localKeys) {
+    let edit;
+    try { edit = JSON.parse(localStorage.getItem(key)); } catch { continue; }
+    if (!edit?.version?.id) continue;
+    if (!savedIds.has(edit.version.id)) {
+      if (edit.version.version_stamp?.length === 10 && edit.version.created) edit.version.version_stamp = versionStamp(new Date(edit.version.created));
+      add(edit.name, edit.version);
+      try { await uploadLyricEdit(edit); } catch { continue; }
+    }
+    try { localStorage.removeItem(key); } catch {}
   }
   for(const s of library){
   const batches = new Map();
@@ -513,5 +668,5 @@ Promise.all([fetch('recordings.json',{cache:'no-store'}).then(r=>r.json()),fetch
     });
   }
   s.versions.sort(compareVersions);
-  const b=make('button','nav-entry');b.dataset.song=s.name;b.textContent=s.name;b.onclick=()=>pickSong(s);$('songList').append(b)}const selected=read(SONG.storage+'-selected-version');const initial=library.find(s=>s.versions.some(v=>v.id===selected))||library[0];if(initial)pickSong(initial,initial.versions.find(v=>v.id===selected));const pending=read(jobKey);if(pending)followMusicJob(pending);}).catch(()=>{$('audioState').textContent='歌曲列表加载失败，请刷新'});
+  const b=make('button','nav-entry');b.dataset.song=s.name;b.textContent=s.name;b.onclick=()=>pickSong(s);$('songList').append(b)}const selected=read(SONG.storage+'-selected-version');const initial=library.find(s=>s.versions.some(v=>v.id===selected))||library[0];if(initial)pickSong(initial,initial.versions.find(v=>v.id===selected));const pending=read(jobKey);if(pending)followMusicJob(pending);else api('api/suno/jobs/active').then(({id})=>{if(id){save(jobKey,id);followMusicJob(id)}}).catch(()=>{});}).catch(()=>{$('audioState').textContent='歌曲列表加载失败，请刷新'});
 })();

@@ -25,7 +25,8 @@ def picture_box(policy):
  that already carry baked-in bars are measured with cropdetect over the selected slice."""
  from workflow.letterbox import detect
  src=policy['source'];t0,t1=policy['slice']
- probe=sp.run(['/opt/homebrew/bin/ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height,sample_aspect_ratio','-of','csv=p=0',src],capture_output=True,text=True,check=True).stdout.strip().split(',')
+ raw_probe=sp.run(['/opt/homebrew/bin/ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height,sample_aspect_ratio','-of','csv=p=0',src],capture_output=True,text=True,check=True).stdout
+ probe=next((ln.strip().split(',') for ln in raw_probe.splitlines() if ',' in ln),[])
  w0,h0=int(probe[0]),int(probe[1])
  try:
   a,b=probe[2].split(':');sar=float(a)/float(b) if float(b) and float(a) else 1.0
@@ -154,4 +155,13 @@ def encode_command(kind,inputs,audio_map,pending,duration):
  name='bilibili-4k60' if kind=='landscape' else 'douyin-1080p60'
  audio_args = (['-c:a', 'flac', '-ar', '48000', '-sample_fmt', 's32', '-bits_per_raw_sample', '24']
                if kind == 'landscape' else ['-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '320k'])
- return FF+inputs+['-filter_complex_threads','4','-filter_complex',graph(kind),'-map','[out]','-map',audio_map,'-t',str(duration),'-r','60','-fps_mode','cfr',*ENCODERS[DEFAULT_ENCODER],'-pix_fmt','yuv420p','-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709','-color_range','tv',*audio_args,'-movflags','+faststart','-progress',str(W/f'{name}.progress'),str(pending)]
+ enc = list(ENCODERS[DEFAULT_ENCODER])
+ # For long full-concert renders (>30 min) on Bilibili, cap HEVC bitrate so 4K60 + FLAC stays safely under Bilibili's 16 GB upload limit (~14.2 GB target).
+ if kind == 'landscape' and duration and float(duration) > 1800 and '-b:v' in enc:
+  v_mbps = max(10, min(35, int((14.2 * 8192.0 / float(duration)) - 2.0)))
+  max_mbps = min(50, int(round(v_mbps * 1.25)))
+  buf_mbps = min(70, v_mbps * 2)
+  bi = enc.index('-b:v'); enc[bi + 1] = f'{v_mbps}M'
+  if '-maxrate' in enc: mi = enc.index('-maxrate'); enc[mi + 1] = f'{max_mbps}M'
+  if '-bufsize' in enc: bufi = enc.index('-bufsize'); enc[bufi + 1] = f'{buf_mbps}M'
+ return FF+inputs+['-filter_complex_threads','4','-filter_complex',graph(kind),'-map','[out]','-map',audio_map,'-t',str(duration),'-r','60','-fps_mode','cfr',*enc,'-pix_fmt','yuv420p','-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709','-color_range','tv',*audio_args,'-movflags','+faststart','-progress',str(W/f'{name}.progress'),str(pending)]

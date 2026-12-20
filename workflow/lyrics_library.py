@@ -121,6 +121,8 @@ def backfill():
                 provider = ('lrclib' if url and url.startswith('https://lrclib.net/api/get/') else
                             'genius' if url and url.startswith(('https://genius.com/', 'https://www.genius.com/')) else None)
                 if provider and a.strip() and b.strip():
+                    if provider == 'genius' and any(ch in a for ch in '♪♫♬') and not any(ch in b for ch in '♪♫♬'):
+                        a = '\n'.join(l for l in b.splitlines() if not re.fullmatch(r'\s*\[[^\]]+\]\s*', l))
                     data = dict(url=url, plain=a.strip()+"\n", sections=b.strip()+"\n", facts=facts[i] if i<len(facts) else None)
                     store(artist, part, provider, url, data)
 

@@ -16,23 +16,26 @@ from fastapi.responses import RedirectResponse
 
 MCP_URL = "https://api.suno.com/mcp"
 ISSUER = "https://studio-api-prod.suno.com/api/v2/external/oauth"
-LOCAL = "http://127.0.0.1:8765"
+LOCAL = "http://127.0.0.1:8160"
+ALLOWED_HOSTS = {"127.0.0.1:8160", "127.0.0.1:8765"}
 CALLBACK = LOCAL + "/api/suno/callback"
 SCOPES = "api:v0 credits:spend download library:read library:write profile:read offline_access"
 router = APIRouter()
 _pending = {}
 _client_id = None
+_client_redirect_uri = None
 _tokens = {}
 _lock = asyncio.Lock()
 _auth_file = Path.home() / "Library" / "Application Support" / "Adele Music" / "suno-oauth.json"
 
 
 def restore_connection():
-    global _client_id
+    global _client_id, _client_redirect_uri
     if _client_id or not _auth_file.is_file():
         return
     data = json.loads(_auth_file.read_text())
     _client_id = data["client_id"]
+    _client_redirect_uri = data.get("redirect_uri")
     _tokens.update(data["tokens"])
 
 
@@ -41,7 +44,10 @@ def save_connection():
     with tempfile.NamedTemporaryFile(mode="w", dir=_auth_file.parent, delete=False) as output:
         temp = Path(output.name)
         try:
-            json.dump({"client_id": _client_id, "tokens": _tokens}, output)
+            payload = {"client_id": _client_id, "tokens": _tokens}
+            if _client_redirect_uri:
+                payload["redirect_uri"] = _client_redirect_uri
+            json.dump(payload, output)
             output.flush()
             os.replace(temp, _auth_file)
         finally:
@@ -59,21 +65,31 @@ async def connection_status():
     return {"authorized": True}
 
 
-def check_origin(request):
-    if request.headers.get("origin") != LOCAL or request.headers.get("host") != "127.0.0.1:8765":
+def check_host(request):
+    host = request.headers.get("host")
+    if host not in ALLOWED_HOSTS:
         raise HTTPException(403, "请从本地歌曲创作页面操作。")
+    return host
+
+
+def check_origin(request):
+    host = check_host(request)
+    if request.headers.get("origin") != f"http://{host}":
+        raise HTTPException(403, "请从本地歌曲创作页面操作。")
+    return host
 
 
 @router.post("/api/suno/connect")
 async def connect(request: Request):
-    check_origin(request)
-    global _client_id
+    host = check_origin(request)
+    callback_url = f"http://{host}/api/suno/callback"
+    global _client_id, _client_redirect_uri
     async with _lock, httpx.AsyncClient(timeout=15) as client:
         restore_connection()
-        if not _client_id:
+        if not _client_id or _client_redirect_uri != callback_url:
             response = await client.post(ISSUER + "/register/", json={
                 "client_name": "本地歌曲创作工作台",
-                "redirect_uris": [CALLBACK],
+                "redirect_uris": [callback_url],
                 "token_endpoint_auth_method": "none",
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
@@ -82,6 +98,7 @@ async def connect(request: Request):
             if response.is_error:
                 raise HTTPException(502, f"Suno 拒绝注册本地客户端（HTTP {response.status_code}）。")
             _client_id = response.json()["client_id"]
+            _client_redirect_uri = callback_url
 
         now = time.monotonic()
         for key in list(_pending):
@@ -90,8 +107,8 @@ async def connect(request: Request):
         state = secrets.token_urlsafe(24)
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-        _pending[state] = (verifier, now + 600)
-        params = urlencode(dict(client_id=_client_id, redirect_uri=CALLBACK, response_type="code",
+        _pending[state] = (verifier, now + 600, callback_url)
+        params = urlencode(dict(client_id=_client_id, redirect_uri=callback_url, response_type="code",
                                 scope=SCOPES, state=state, code_challenge=challenge,
                                 code_challenge_method="S256", resource=MCP_URL))
         return {"url": ISSUER + "/authorize/?" + params}
@@ -115,9 +132,10 @@ async def callback(state: str = "", code: str = ""):
     proof = _pending.pop(state, None)
     if not code or not proof or proof[1] < time.monotonic():
         raise HTTPException(400, "授权未完成或已过期，请返回歌曲创作页面重试。")
+    redirect_uri = proof[2] if len(proof) > 2 else CALLBACK
     async with _lock, httpx.AsyncClient(timeout=15) as client:
         await exchange(client, dict(grant_type="authorization_code", code=code,
-                                    code_verifier=proof[0], redirect_uri=CALLBACK, resource=MCP_URL))
+                                    code_verifier=proof[0], redirect_uri=redirect_uri, resource=MCP_URL))
     return RedirectResponse("/api/suno/connected", headers={"Referrer-Policy": "no-referrer"})
 
 
@@ -140,6 +158,29 @@ async def access_token():
             async with httpx.AsyncClient(timeout=15) as client:
                 await exchange(client, dict(grant_type="refresh_token", refresh_token=_tokens["refresh_token"]))
         return _tokens["access_token"]
+
+
+def rate_limit_wait(message, attempt):
+    """Suno 限流时返回应等待的秒数（按 retry_after_seconds 逐次加长）；其他错误返回 None。"""
+    try:
+        detail = json.loads(message or "")
+    except ValueError:
+        return None
+    if not isinstance(detail, dict) or "rate_limited" not in (detail.get("code"), detail.get("reason")):
+        return None
+    return max(float(detail.get("retry_after_seconds") or 1), 1) * (attempt + 1)
+
+
+def friendly_error(message):
+    try:
+        detail = json.loads(message or "")
+    except ValueError:
+        detail = None
+    if isinstance(detail, dict) and "rate_limited" in (detail.get("code"), detail.get("reason")):
+        return "Suno 请求过于频繁，已多次重试仍被限流，请稍后在页面上重试。"
+    if isinstance(detail, dict) and detail.get("error"):
+        return str(detail["error"])[:350]
+    return (message or "Suno 拒绝了请求。")[:350]
 
 
 class SunoSession:
@@ -186,12 +227,17 @@ class SunoSession:
         self.headers["MCP-Protocol-Version"] = result["protocolVersion"]
         await self.send("notifications/initialized")
 
-    async def call(self, name, arguments):
-        result = await self.send("tools/call", {"name": name, "arguments": arguments})
-        if result.get("isError"):
+    async def call(self, name, arguments, retries=6):
+        for attempt in range(retries + 1):
+            result = await self.send("tools/call", {"name": name, "arguments": arguments})
+            if not result.get("isError"):
+                break
             message = next((item.get("text") for item in result.get("content", [])
                             if item.get("type") == "text"), None)
-            raise RuntimeError((message or "Suno 拒绝了请求。")[:350])
+            wait = rate_limit_wait(message, attempt)
+            if wait is None or attempt == retries:
+                raise RuntimeError(friendly_error(message))
+            await asyncio.sleep(wait)
         if result.get("structuredContent") is not None:
             return result["structuredContent"]
         for item in result.get("content", []):

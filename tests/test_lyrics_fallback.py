@@ -1,5 +1,6 @@
 from pathlib import Path
 from argparse import Namespace
+import json
 import sys
 import tempfile
 import unittest
@@ -57,6 +58,16 @@ class LyricFallbackTests(unittest.TestCase):
             fetch_part(session, 'Song', 'Artist', 'https://genius.com/Artist-song-lyrics')
         session.get.assert_called_once()
 
+    def test_verified_reference_cache_retains_provider(self):
+        from workflow.lyrics_library import store
+
+        url = 'https://example.org/verified-song'
+        saved = {'url': url, 'plain': TEXT, 'sections': TEXT, 'facts': {'provider': 'verified_source'}}
+        store('Artist', 'Song', 'verified', url, saved)
+        session = Mock()
+        self.assertEqual(fetch_part(session, 'Song', 'Artist'), (url, TEXT, TEXT, saved['facts']))
+        session.get.assert_not_called()
+
     def test_wrong_artist_title_instrumental_or_empty_text_is_rejected(self):
         for changes in [{'artistName': 'Cover Artist'}, {'trackName': 'Different Song'},
                         {'instrumental': True}, {'plainLyrics': ''}]:
@@ -81,6 +92,39 @@ class LyricFallbackTests(unittest.TestCase):
         self.assertEqual(result[1], TEXT + '\n')
         self.assertNotIn('[00:', result[2])
 
+    def test_cjk_reference_does_not_require_word_separators(self):
+        from workflow.live.lyrics import guess_lang
+        examples = {
+            'ja': 'これはテスト用の文章です',
+            'ko': '테스트를위한임시문장입니다',
+            'zh': '这是一段用于测试的示例文字',
+        }
+        for lang, line in examples.items():
+            with self.subTest(lang=lang):
+                text = '\n'.join([line] * 3)
+                session = Mock()
+                session.get.return_value = response(track(plainLyrics=text))
+                self.assertEqual(guess_lang(text), lang)
+                self.assertEqual(reference(session, 'Song', 'Artist')[1], text + '\n')
+
+    def test_pinned_utaten_page_requires_exact_song_and_artist(self):
+        from workflow.lyrics_fallback import utaten_reference
+        page = {
+            '@type': 'MusicComposition', 'name': 'テスト曲',
+            'recordedAs': {'byArtist': {'name': 'Test Artist'}},
+        }
+        session = Mock()
+        session.get.return_value = response()
+        session.get.return_value.text = (
+            '<script type="application/ld+json">' + json.dumps(page) + '</script>'
+            '<div class="lyricBody"><div class="hiragana">歌<span class="rt">うた</span>'
+            '<br>別の行<br>最後の行</div></div>'
+        )
+        url = 'https://utaten.com/lyric/test1/'
+        self.assertEqual(utaten_reference(session, url, 'テスト曲', 'Test Artist')[1], '歌\n別の行\n最後の行\n')
+        with self.assertRaisesRegex(ValueError, '不匹配'):
+            utaten_reference(session, url, '別の曲', 'Test Artist')
+
     def test_not_found_performance_can_use_base_reference(self):
         session = Mock(); session.get.side_effect = [response(status=404), response([]), response(track())]
         self.assertEqual(reference(session, 'Song - Live at Festival', 'Artist')[3]['title'], 'Song')
@@ -93,8 +137,9 @@ class LyricFallbackTests(unittest.TestCase):
         self.assertTrue(session.get.call_args.args[0].endswith('/search'))
 
     def test_service_errors_are_kept_when_both_sources_fail(self):
+        from workflow.live.lyrics import ReferenceProviderUnavailable
         session = Mock(); session.get.side_effect = [response(status=403), response(status=503)]
-        with self.assertRaisesRegex(ValueError, 'Genius:.*LRCLIB:'):
+        with self.assertRaisesRegex(ReferenceProviderUnavailable, 'Genius:.*LRCLIB:'):
             fetch_part(session, 'Song', 'Artist')
 
     def test_selection_priority_keeps_failed_jobs_before_untouched_jobs(self):
@@ -113,13 +158,16 @@ class LyricFallbackTests(unittest.TestCase):
         from workflow.live.paths import read_json, write_json
         directory = self.root / 'song'; directory.mkdir()
         write_json(directory / 'song.json', {'manual': True, 'slice': [1, 200]})
-        item = {'idx': 1, 'name': 'song', 'title': 'Song', 'artist': 'Artist', 'parts': ['Song'], 'notes': ''}
+        item = {'idx': 1, 'name': 'song', 'title': 'Song', 'artist': 'Cover Artist',
+                'reference_artist': 'Artist', 'parts': ['Song'], 'notes': ''}
         concert = Mock(); concert.song_items.return_value = [item]; concert.make_song_dir.return_value = directory
         facts = {'provider': 'lrclib', 'title': 'Song', 'artists': 'Artist', 'url': 'https://lrclib.net/api/get/123'}
         with patch.dict(sys.modules, {'llm': Mock()}), patch('workflow.live.lyrics.fetch_part',
-                return_value=(facts['url'], TEXT, TEXT, facts)):
+                return_value=(facts['url'], TEXT, TEXT, facts)) as fetch:
             stage_lyrics(concert, Namespace(songs=['song'], force=False))
+        self.assertEqual(fetch.call_args.args[1:3], ('Song', 'Artist'))
         info = read_json(directory / 'song.json')
+        self.assertEqual(info['artist'], 'Cover Artist')
         self.assertTrue(info['manual']); self.assertEqual(info['slice'], [1, 200])
         self.assertEqual(info['genius_urls'], [])
         self.assertEqual(info['reference_sources'], [{'provider': 'lrclib', 'url': facts['url']}])
@@ -139,13 +187,14 @@ class LyricFallbackTests(unittest.TestCase):
             task_path = Path(args[5])
             calls.append(read_json(task_path)['song'])
             write_json(task_path.parent / 'result.json',
-                       {'status': 'failed', 'error': '未获取到参考歌词：Genius 403; LRCLIB 503'})
+                       {'status': 'failed', 'error': '未获取到参考歌词：Genius 403; LRCLIB 503',
+                        'reference_provider_unavailable': int(calls[-1]) >= 3})
             return SimpleNamespace(returncode=1)
         with patch.object(pipeline, 'execution_resources', return_value=(self.root / 'dispatch.lock', self.root / 'slots')), patch.object(
                 pipeline, 'batch_tasks', return_value=(jobs, {})), patch.object(
                 pipeline, 'existing_workers', return_value={}), patch.object(
                 pipeline.subprocess, 'run', side_effect=fail_worker):
             result = pipeline.run_batch(batch, ['subtitles'], {})
-        self.assertEqual(calls, ['0', '1', '2'])
+        self.assertEqual(calls, ['0', '1', '2', '3', '4', '5'])
         self.assertEqual(result['status'], 'paused')
         self.assertEqual(len(read_json(batch / 'PAUSED')['jobs']), 3)

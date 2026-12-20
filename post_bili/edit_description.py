@@ -17,7 +17,10 @@ def redacted_error(error):
                   r"\1[redacted]", str(error))
 
 
-def show(bvid):
+def show(bvid, aid=None):
+    if aid:
+        from post_bili.edit_cover import editor_view
+        return editor_view(aid)
     output = subprocess.check_output(
         [ROOT / "bin/biliup", "-u", ROOT / "post_bili/cookies.json", "show", bvid],
         cwd=ROOT, timeout=25, stderr=subprocess.PIPE)
@@ -135,7 +138,7 @@ def sync_archive(bvid, body, receipt, record_path, backup, *, only_if_truncated=
     if (previous.get("description_sha256") == expected_hash
             and previous.get("status") == "accepted_pending_verification"):
         return False
-    before = show(bvid)
+    before = show(bvid, aid=receipt.get("aid"))
     archive = before["archive"]
     if archive.get("state") == -100:
         raise ValueError("稿件已下架，不能同步简介")
@@ -147,7 +150,7 @@ def sync_archive(bvid, body, receipt, record_path, backup, *, only_if_truncated=
         if not (backup / (bvid + ".json")).exists():
             write_json(backup / (bvid + ".json"), before)
         keys = ("aid", "copyright", "source", "tid", "desc_v2", "dynamic", "tag",
-                "interactive", "mission_id", "no_reprint", "is_only_self", "charging_pay", "cover")
+                "interactive", "mission_id", "no_reprint", "is_only_self", "charging_pay", "cover", "cover43")
         cookies = bili_cookies()
         payload = {k: archive[k] for k in keys if k in archive}
         payload.update(title=archive["title"], desc=body, desc_format_id=9999,
@@ -164,11 +167,20 @@ def sync_archive(bvid, body, receipt, record_path, backup, *, only_if_truncated=
                                  timeout=30)
         response.raise_for_status()
         result = response.json()
+        if result.get("code") in (21004, 21028) and payload.get("mission_id"):
+            payload["mission_id"] = 0
+            response = requests.post("https://member.bilibili.com/x/vu/web/edit",
+                                     params={"csrf": cookies["bili_jct"]}, cookies=cookies, json=payload,
+                                     headers={"User-Agent": "adele-workflow/1.0",
+                                              "Referer": "https://member.bilibili.com/platform/upload/video/frame"},
+                                     timeout=30)
+            response.raise_for_status()
+            result = response.json()
         if result.get("code") != 0:
             raise ValueError(f"简介同步失败 {result.get('code')} {result.get('message', '')}")
         write_json(record_path, {"bvid": bvid, "description_sha256": expected_hash,
                                 "description_chars": len(body), "status": "accepted_pending_verification"})
-    after = show(bvid)
+    after = show(bvid, aid=receipt.get("aid"))
     assert after["archive"]["title"] == archive["title"], "标题发生变化"
     assert after["archive"]["cover"] == archive["cover"], "封面发生变化"
     assert [v["cid"] for v in after["videos"]] == [v["cid"] for v in before["videos"]], "视频发生变化"
@@ -183,3 +195,43 @@ def sync_archive(bvid, body, receipt, record_path, backup, *, only_if_truncated=
                             "status": "verified" if verified else "accepted_pending_verification",
                             "state": after["archive"].get("state_desc")})
     return verified
+
+
+def post_and_pin_comment(aid, message, *, bvid=""):
+    """Post a top-level UP comment on Bilibili and pin it (`reply/add` + `reply/top`)."""
+    cookies = bili_cookies()
+    csrf = cookies["bili_jct"]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": f"https://www.bilibili.com/video/{bvid}/" if bvid else "https://www.bilibili.com/",
+        "Origin": "https://www.bilibili.com",
+    }
+    r = requests.post(
+        "https://api.bilibili.com/x/v2/reply/add",
+        cookies=cookies,
+        headers=headers,
+        data={"type": 1, "oid": int(aid), "message": message, "plat": 1, "csrf": csrf},
+        timeout=30,
+    )
+    r.raise_for_status()
+    res = r.json()
+    if res.get("code") != 0:
+        raise ValueError(f"发送评论失败 {res.get('code')} {res.get('message', '')}")
+    rpid = (res.get("data") or {}).get("rpid") or (res.get("data") or {}).get("rpid_str")
+    pinned = False
+    pin_msg = ""
+    if rpid:
+        import time
+        time.sleep(3)
+        pr = requests.post(
+            "https://api.bilibili.com/x/v2/reply/top",
+            cookies=cookies,
+            headers=headers,
+            data={"type": 1, "oid": int(aid), "rpid": int(rpid), "action": 1, "csrf": csrf},
+            timeout=30,
+        )
+        pr.raise_for_status()
+        pres = pr.json()
+        pinned = pres.get("code") == 0
+        pin_msg = f"{pres.get('code')} {pres.get('message', '')}".strip()
+    return {"rpid": rpid, "pinned": pinned, "pin_msg": pin_msg}

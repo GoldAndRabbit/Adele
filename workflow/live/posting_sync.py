@@ -27,14 +27,15 @@ def _norm(value):
 
 def registered_artist_zh(info, item, song, manual=None):
     """这首歌应该用的歌手中文名；没有可用的登记返回 None。
-    人工署名优先；其次是整场登记的 artist_zh，只给这场的主唱本人。"""
+    人工署名优先；其次是整场登记的 artist_zh（只给主唱本人）；最后查全局规范译名表。"""
     if manual and CJK.search(manual):
         return manual
     registered = (info.get("artist_zh") or "").strip()
     english = song.get("artist") or item.get("artist") or info.get("artist")
     if CJK.search(registered) and _norm(english) == _norm(info.get("artist")):
         return registered
-    return None
+    from workflow.artist_credit import canonical_artist_zh
+    return canonical_artist_zh(english)
 
 
 def retag(tags, old, new):

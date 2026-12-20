@@ -151,6 +151,8 @@ def revise(concert, item, review):
         for path in sorted(stage.rglob("*")):
             if path.is_file():
                 path.replace(subs / path.relative_to(stage))
+    from workflow.timeline_anchor import export_song_anchor
+    export_song_anchor(concert, item)
     return {"status": "updated", "speech_cues": speech_count, "lyric_cues": len(cues) - speech_count,
             "former_lyric_units": sum(u["type"] != "讲话" and not u.get("dropped") for u in original)}
 

@@ -67,6 +67,22 @@ def _generate_one(concert, item, spec, base, model, worker=None, *, replace_exis
     if pinned and (pinned['source_time'] != spec['source_time']
                    or pinned['reference_sha256'] != hashlib.sha256(reference).hexdigest()):
         raise ValueError(f'{name}: 选帧与已确认的时间码或原片不一致')
+    source_kind = spec.get('source_cover_kind')
+    if source_kind in {'artwork', 'mv_scene'}:
+        if not pinned or not spec.get('scene_note'):
+            raise ValueError('原片封面须登记已核实的时间码与画面说明')
+        from workflow.reviewed_cover import stage
+        framing = {**spec['review_framing'], 'repair_credit_layout': True}
+        key = hashlib.sha256(reference + json.dumps(framing, sort_keys=True).encode() + b'brand-safe-credit').hexdigest()[:16]
+        review_dir = base/name/key/'attempt-001'/'cover-review'
+        review_dir.mkdir(parents=True, exist_ok=True)
+        request = review_dir/'request.json'
+        write_json(request, dict(slug=concert.slug, name=name, source_time=spec['source_time'],
+                                 raw=str(source), input=str(source), framing=framing,
+                                 metadata={'source_cover_kind': source_kind, 'scene_note': spec['scene_note']}))
+        if not (review_dir/'stage.json').exists():
+            stage(request, review_dir)
+        return dict(song=name, status='awaiting_visual_review', stage=str(review_dir))
     check_group_reference(item, spec, reference)
     check_for_blink(source, spec, 'reference')
     prompt = spec.get('prompt_override') or concert_prompt(spec['scene_note'], bool(helmet_args))

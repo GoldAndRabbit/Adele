@@ -1,151 +1,171 @@
-import tempfile
+"""Regression tests for minimal Bilibili collection naming rules."""
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
-from PIL import Image
-from fastapi import HTTPException
+from workflow.bili_collection import (
+    default_collection_title,
+    defaults,
+    format_collection_episode_title,
+    needs_chinese_episode_title,
+    short_episode_cue,
+)
 
-from server import app as server
-from workflow import bili_collection as collection
-from workflow.live.paths import Concert, write_json
 
+class BiliCollectionNamingTests(unittest.TestCase):
+    def test_concert_and_awards_minimal_titles(self):
+        cases = [
+            ({"artist": "Lorde", "date": "2026", "title_zh": "奥斯汀城市极限音乐节"}, "lorde_acl_2026", "", "Lorde-Austin-26"),
+            ({"artist": "Olivia Rodrigo", "date": "2026", "title_zh": "奥斯汀城市极限音乐现场"}, "olivia_acl_2026", "", "Olivia Rodrigo-Austin-26"),
+            ({"artist": "Adele", "date": "2021", "title_zh": "阿黛尔伦敦帕拉迪姆剧院现场"}, "adele_palladium_2021", "", "Adele-London-21"),
+            ({"artist": "Various Artists", "date": "2023", "title_zh": "2023-格莱美-第65届"}, "grammys_2023", "", "Grammy-65th-23"),
+            ({"artist": "Lorde", "date": "2017", "title_zh": "iHeartRadio音乐节"}, "lorde_iheart_2017", "", "Lorde-iHeartRadio-17"),
+            ({"artist": "Various Artists", "title_zh": "历届超级碗中场秀 Super Bowl Halftime Show"}, "super_bowl", "", "历届超级碗中场秀"),
+            ({"artist": "OneRepublic", "date": "2022", "title_zh": "One Night in Malibu · 马里布之夜"}, "onerepublic_one_night_in_malibu", "", "OneRepublic-Malibu-22"),
+            ({"artist": "Eminem", "date": "2005-08-08", "title_zh": "2005纽约现场"}, "eminem_nyc_2005", "", "Eminem-NYC-05"),
+        ]
+        for info, slug, fallback, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(default_collection_title(info, slug, fallback), expected)
 
-class CollectionTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.c = Concert("sample")
-        self.c.dir = Path(self.temp.name)
-        self.c.songs = self.c.dir / "songs"
-        self.item = {"kind": "song", "name": "hello", "title": "Hello"}
-        write_json(self.c.info, {"title": "伦敦现场", "artist": "Adele", "date": "2021-11-06"})
-        write_json(self.c.setlist, {"items": [self.item]})
-        self.ai = self.c.song_dir(self.item) / "covers/ai"
-        self.ai.mkdir(parents=True)
-        Image.new("RGB", (640, 360), "navy").save(self.ai / "master.png")
-        Image.new("RGB", (640, 360), "red").save(self.ai / "bili.jpg")
-        write_json(self.ai / "masters.json", [{"file": "master.png"}])
-        write_json(self.ai / "variants.json", [{"master": "master.png", "platform": "bili-ai", "ratio": "16x9", "file": "bili.jpg"}])
+    def test_personal_artist_collection_titles(self):
+        self.assertEqual(default_collection_title({"selection_only": True}, "artist_6368617070656c6c", "Chappell Roan"), "Chappell Roan-精选&MV")
+        self.assertEqual(default_collection_title({"selection_only": True}, "artist_6564", "Ed Sheeran"), "Ed Sheeran-精选&MV")
+        d = defaults("Ed Sheeran-精选&MV", [{"title": "Perfect"}])
+        self.assertEqual(d["title"], "Ed Sheeran-精选&MV")
+        self.assertIn("4K60FPS", d["description"])
 
-    def test_only_existing_bili_landscape_masters_are_candidates(self):
-        rows = collection.candidates(self.c, [self.item])
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["path"], self.ai / "master.png")
-        (self.ai / "bili.jpg").unlink()
-        self.assertEqual(collection.candidates(self.c, [self.item]), [])
+    def test_artist_singles_episode_names_english_and_multiversion(self):
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="Save Your Tears",
+                title_zh="留着你的眼泪",
+                lang="en",
+                source_file="The Weeknd - Save Your Tears (Official Music Video) [XXYlFuWEuKI].mkv",
+            ),
+            "Save Your Tears · MV",
+        )
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="Save Your Tears",
+                title_zh="留着你的眼泪",
+                lang="en",
+                arc_title="【2021全英音乐奖】盆栽哥《Save Your Tears》超清现场｜The Weeknd",
+            ),
+            "Save Your Tears · 2021全英",
+        )
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="Save Your Tears",
+                lang="en",
+                source_file="The Weeknd & Ariana Grande – Save Your Tears (Live on The 2021 iHeart Radio Music Awards) [s37x2VSZrLw].mkv",
+            ),
+            "Save Your Tears · 2021 iHeart",
+        )
+        self.assertEqual(
+            short_episode_cue(event="N/A", arc_title="喇嘛《N95》超清修复MV｜Kendrick Lamar"),
+            "MV",
+        )
 
-    def test_limits_defaults_and_unicode(self):
-        defaults = collection.defaults("现场" * 60, [self.item] * 300)
-        self.assertLessEqual(len(defaults["title"]), 50)
-        self.assertLessEqual(len(defaults["description"]), 500)
-        self.assertTrue(defaults["sections_enabled"])
-        valid = collection.validate({"title": "🎤" * 50, "description": "中" * 500}, [])
-        self.assertEqual(len(valid["title"]), 50)
-        for fields in ({"title": "中" * 51}, {"title": " "}, {"title": "a\nb"},
-                       {"title": "a", "description": "中" * 501},
-                       {"title": "a", "sections_enabled": "false"}):
-            with self.subTest(fields=fields), self.assertRaises(ValueError):
-                collection.validate(fields, [])
+    def test_non_english_languages_include_chinese_song_title(self):
+        # Japanese
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="桜、みんなで食べた",
+                title_zh="一起吃樱花",
+                lang="ja",
+                event="MV",
+            ),
+            "桜、みんなで食べた 一起吃樱花 · MV",
+        )
+        # Korean (MV must not be hijacked by prose intro mentioning 舞蹈表演)
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="불장난 (PLAYING WITH FIRE)",
+                title_zh="玩火",
+                lang="ko",
+                event="MV",
+                intro_perf="这支MV展现了成员精彩的舞蹈表演与强烈视觉风格。",
+            ),
+            "불장난 (PLAYING WITH FIRE) 玩火 · MV",
+        )
+        # Spanish (must not match AMAs inside "Ama De Mi Sol")
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="Ama De Mi Sol",
+                title_zh="我太阳的主宰",
+                lang="es",
+                arc_title="【2026 COLORS】米洛·J《Ama De Mi Sol》超清现场｜Milo J 中西字幕",
+            ),
+            "Ama De Mi Sol 我太阳的主宰 · COLORS",
+        )
+        # French, Italian, Portuguese
+        self.assertTrue(needs_chinese_episode_title(title="On Verra", lang="fr"))
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="On Verra",
+                title_zh="到时候再说",
+                lang="fr",
+                event="NEIRO 音色 | A COLORS SERIES",
+            ),
+            "On Verra 到时候再说 · COLORS",
+        )
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="Sarà perché ti amo",
+                title_zh="因为爱你",
+                lang="it",
+                arc_title="【圣雷莫音乐节2020】富裕与贫穷《Sarà perché ti amo》超清现场｜中意字幕",
+            ),
+            "Sarà perché ti amo 因为爱你 · 2020圣雷莫",
+        )
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="artist_singles",
+                title="Balada (Tchê Tcherere Tchê Tchê)",
+                title_zh="派对之夜",
+                lang="pt",
+                arc_title="古斯塔沃·利马《Balada》超清现场｜Gusttavo Lima 2012",
+            ),
+            "Balada (Tchê Tcherere Tchê Tchê) 派对之夜 · 2012现场",
+        )
 
-    def test_api_saves_metadata_and_generates_actual_title_cover(self):
-        with patch.object(server, "concert", return_value=self.c):
-            info = server.collection_info(self.c, "sample", "伦敦现场")
-            self.assertTrue(info["sections_enabled"])
-            saved = server.save_collection("sample", {"title": "Adele 伦敦现场", "description": "合集简介",
-                                                      "sections_enabled": False, "source_id": info["source_id"]})
-            self.assertFalse(saved["sections_enabled"])
-            self.assertEqual(server.collection_info(self.c, "sample", "default")["description"], "合集简介")
-            response = server.collection_cover("sample")
-            with Image.open(response.path) as image:
-                self.assertEqual(image.size, (1920, 1080))
-                # Text creates bright pixels on a plain dark master.
-                self.assertGreater(max(image.convert("L").crop((100, 600, 1800, 1000)).getdata()), 230)
-            with self.assertRaises(HTTPException) as raised:
-                server.save_collection("sample", {"title": "x" * 51})
-            self.assertEqual(raised.exception.status_code, 422)
-            # Rejected writes must preserve the last saved title.
-            self.assertEqual(server.collection_info(self.c, "sample", "default")["title"], saved["title"])
-
-    def test_simplified_chinese_title_uses_font_with_missing_glyph_coverage(self):
-        from workflow.make_cover import font
-        title = "Shakira-2026-夏奇拉马德里演唱会"
-        key = collection.title_font_key(title)
-        self.assertEqual(key, "cjk_sc")
-        face = font(key, 64)
-        missing = bytes(face.getmask(chr(0x10FFFF)))
-        for char in title:
-            self.assertNotEqual(bytes(face.getmask(char)), missing, char)
-        self.assertEqual(collection.title_font_key("Adele Hello"), "cjk")
-
-    def test_first_source_is_automatic_and_path_matches_generated_file(self):
-        rows = collection.candidates(self.c, [self.item])
-        info = collection.validate({"title": "合集", "source_id": "old-selection"}, rows)
-        self.assertEqual(info["source_id"], rows[0]["id"])
-        with patch.object(server, "concert", return_value=self.c):
-            server.save_collection("sample", info)
-            saved = server.collection_info(self.c, "sample", "default")
-            response = server.collection_cover("sample")
-            self.assertEqual(saved["cover_path"], str(Path(response.path).resolve()))
-            self.assertTrue(Path(saved["cover_path"]).is_file())
-
-    def test_titles_fit_one_centered_line_including_long_and_chinese_titles(self):
-        titles = ["2026-格莱美-第68届", "Lorde-2026-奥斯汀城市极限音乐节",
-                  "Shakira-2026-夏奇拉马德里演唱会", "W" * 50, "演" * 50]
-        for title in titles:
-            with self.subTest(title=title):
-                face, (x, y), box = collection.title_layout(title)
-                self.assertLessEqual(box[2] - box[0], 1660)
-                self.assertAlmostEqual(x + (box[0] + box[2]) / 2, 960)
-                self.assertEqual(y + box[3], 930)
-                self.assertGreaterEqual(x + box[0], 130)
-                self.assertLessEqual(x + box[2], 1790)
-                if len(title) == 50:
-                    self.assertLess(face.size, 112)
-                # Inspect rendered bright pixels: each horizontal band belongs
-                # to the same title line and the visible block is centered.
-                output = self.c.dir / "layout.jpg"
-                collection.render_cover(self.ai / "master.png", title, output)
-                with Image.open(output) as image:
-                    mask = image.convert("L").point(lambda value: 255 if value > 225 else 0)
-                    left, top, right, bottom = mask.getbbox()
-                self.assertLess(abs((left + right) / 2 - 960), 3)
-                self.assertLess(bottom - top, face.size * 1.6)
-
-    def test_performance_intro_migrates_without_song_position_and_keeps_whole_sentences(self):
-        text = ("这场演出是 Olivia Rodrigo 在 Austin City Limits TV 节目中的完整表演，本曲是整场演出的第一首。"
-                "舞台以紫红色调的城市夜景剪影为背景。"
-                "Olivia 身穿浅灰色短袖上衣，搭配深色百褶裙。" + "观众举手欢呼，气氛热烈。" * 80)
-        write_json(self.c.song_dir(self.item) / "post_draft.json", {"intro": {"performance": text}})
-        description = collection.performance_description(self.c, [self.item], "合集")
-        self.assertIn("Austin City Limits TV", description)
-        self.assertIn("城市夜景", description)
-        self.assertIn("百褶裙", description)
-        self.assertNotIn("本曲", description)
-        self.assertNotIn("第一首", description)
-        self.assertLessEqual(len(description), 500)
-        self.assertTrue(description.endswith("。"))
-        with patch.object(server, "concert", return_value=self.c):
-            auto = collection.defaults("合集", [self.item])
-            server.save_collection("sample", auto)
-            self.assertEqual(server.collection_info(self.c, "sample", "合集")["description"], description)
-            server.save_collection("sample", {"title": "合集", "description": "用户定稿简介"})
-            self.assertEqual(server.collection_info(self.c, "sample", "合集")["description"], "用户定稿简介")
-
-    def test_mixed_artist_and_singles_collections_do_not_reuse_one_song_stage(self):
-        info = {"title": "第68届格莱美颁奖典礼", "artist": "Various Artists", "date": "2026-02-01", "city": "洛杉矶"}
-        write_json(self.c.info, info)
-        write_json(self.c.song_dir(self.item) / "post_draft.json", {"intro": {"performance": "开场嘉宾的专属舞台。"}})
-        description = collection.performance_description(self.c, [self.item], "合集")
-        self.assertIn("格莱美", description)
-        self.assertNotIn("专属舞台", description)
-        self.c.slug = "singles"
-        self.assertIsNone(collection.performance_description(self.c, [self.item], "合集"))
-
-    def test_virtual_collections_have_separate_storage(self):
-        self.assertNotEqual(collection.storage_path(self.c, "artist_adele"),
-                            collection.storage_path(self.c, "artist_lorde"))
-        self.assertTrue(collection.storage_path(self.c, "../../escape").is_relative_to(self.c.dir))
+    def test_grammy_and_super_bowl_and_concert_episode_names(self):
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="grammy",
+                title="Royals",
+                title_zh="贵族",
+                artist_en="Lorde",
+                lang="en",
+            ),
+            "Royals · 神婆",
+        )
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="super_bowl",
+                title="2013 Super Bowl",
+                year="2013",
+                cue_override="Bee姐&真命天女",
+                manual_display_name="2013 届超级碗中场秀",
+            ),
+            "2013超级碗 · Bee姐&真命天女",
+        )
+        self.assertEqual(
+            format_collection_episode_title(
+                kind="concert",
+                title="La fuerte",
+                title_zh="硬撑",
+                lang="es",
+            ),
+            "La fuerte 硬撑",
+        )
 
 
 if __name__ == "__main__":

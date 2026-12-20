@@ -21,8 +21,30 @@
     return r.json();
   };
 
-  let runs = [], runId = stored("cover-ab-run"), data = null, show = "", perRow = "4";
+  const urlRun = new URLSearchParams(location.search).get("run") || "";
+  let runs = [], runId = urlRun || stored("cover-ab-run"), data = null, show = "", qcFilter = "all", sortMode = "default", perRow = "4";
   let runsTimer = null, dataTimer = null, retryTimer = null, dataSeq = 0, visible = [];
+
+  const parseQc = row => {
+    const tier = String(row.tier || "");
+    const score = row.qc_score != null ? Number(row.qc_score)
+      : (() => { const m = tier.match(/海报QC\s*(\d+)\/10/); return m ? Number(m[1]) : null; })();
+    const ok = row.qc_ok != null ? Boolean(row.qc_ok)
+      : (score != null ? !tier.includes("待微调") : null);
+    const issue = row.qc_issue || (() => { const m = tier.match(/待微调[:：]\s*([^）)]+)/); return m ? m[1].trim() : ""; })();
+    const abVerdict = row.ab_verdict || "";
+    const abReason = row.ab_reason || "";
+    let bucket = "pending";
+    if (!row.done) bucket = "pending";
+    else if (row.replaced) bucket = "replaced";
+    else if (abVerdict === "replace") bucket = "ab_replace";
+    else if (abVerdict === "keep_old") bucket = "ab_keep";
+    else if (ok === true) bucket = "clean_unreplaced";
+    else if (ok === false && score != null && score >= 7) bucket = "warn_high";
+    else if (ok === false) bucket = "warn_low";
+    else bucket = "other";
+    return { score, ok, issue, abVerdict, abReason, bucket };
+  };
 
   // ---- 侧边栏
   const side = node("aside", "cover-ab-side");
@@ -45,6 +67,20 @@
   const controls = node("div", "cover-ab-controls");
   const showSelect = node("select");
   showSelect.setAttribute("aria-label", "按场次筛选");
+  const filterSelect = node("select");
+  filterSelect.setAttribute("aria-label", "按上线与QC状态筛选");
+  const sortSelect = node("select");
+  sortSelect.setAttribute("aria-label", "排序方式");
+  for (const [v, t] of [
+    ["default", "默认顺序"],
+    ["score_desc", "QC分数 高→低"],
+    ["score_asc", "QC分数 低→高"],
+    ["replaced_first", "已上线优先"],
+  ]) {
+    const o = node("option", "", t);
+    o.value = v;
+    sortSelect.append(o);
+  }
   const rowSelect = node("select");
   rowSelect.setAttribute("aria-label", "每行几首");
   for (const n of ["2", "3", "4", "6", "8"]) {
@@ -55,9 +91,13 @@
   rowSelect.value = perRow;
   const showLabel = node("label", "", "场次 ");
   showLabel.append(showSelect);
+  const filterLabel = node("label", "", "状态 ");
+  filterLabel.append(filterSelect);
+  const sortLabel = node("label", "", "排序 ");
+  sortLabel.append(sortSelect);
   const rowLabel = node("label", "", "密度 ");
   rowLabel.append(rowSelect);
-  controls.append(showLabel, rowLabel);
+  controls.append(showLabel, filterLabel, sortLabel, rowLabel);
   const statusRow = node("div", "cover-ab-status-row");
   statusRow.append(status, retry);
   head.append(title, statusRow, note, controls);
@@ -66,6 +106,8 @@
   root.replaceChildren(side, main);
 
   showSelect.addEventListener("change", () => { show = showSelect.value; renderGrid(); });
+  filterSelect.addEventListener("change", () => { qcFilter = filterSelect.value; renderGrid(); });
+  sortSelect.addEventListener("change", () => { sortMode = sortSelect.value; renderGrid(); });
   const rowByKind = {};                      // 用户改过的密度按记录类型记住；没改过时三列的记录默认每行 2 首
   const isFrames = () => !data || data.kind === "frames";
   const columns = () => data?.columns || [{ key: "old", label: "原有" }, { key: "new", label: "新算法", accent: true }];
@@ -109,27 +151,57 @@
     refresh();
   }
 
-  function figure(row, col) {
+  function figure(row, col, qc) {
     const which = col.key;
-    const fig = node("figure", `cover-ab-pic ${col.accent ? "new" : "old"}`);
+    const isNew = Boolean(col.accent);
+    let tone = "";
+    if (isNew && row.done) {
+      if (row.replaced || qc.ok === true) tone = " qc-pass";
+      else if (qc.ok === false && qc.score != null && qc.score >= 7) tone = " qc-warn";
+      else if (qc.ok === false) tone = " qc-fail";
+    }
+    const fig = node("figure", `cover-ab-pic ${isNew ? "new" : "old"}${tone}`);
     const generic = !isFrames();
     const available = generic ? Boolean(row.done && row.has?.[which]) : which === "old" || row.done;
     if (available) {
+      const wrap = node("div", "cover-ab-pic-wrap");
       const img = node("img");
       img.loading = "lazy";
       img.decoding = "async";
       img.alt = `${row.title} ${col.label}`;
       img.src = `/api/cover_frame_ab/${data.id}/${row.index}/${which}.jpg?v=${row.done ? row.v : 0}`;
       img.addEventListener("error", () => { fig.classList.add("missing"); img.remove(); }, { once: true });
-      fig.append(img);
+      wrap.append(img);
+      if (isNew && row.done) {
+        const corner = node("div", "cover-ab-corner-badges");
+        if (qc.score != null) {
+          const scCls = qc.ok === true ? "pass" : qc.score >= 7 ? "warn" : "fail";
+          corner.append(node("span", `cover-ab-pill score ${scCls}`, `${qc.score}/10`));
+        }
+        if (row.replaced) {
+          corner.append(node("span", "cover-ab-pill live", "✓ 已上线"));
+        } else if (qc.abVerdict === "replace") {
+          corner.append(node("span", "cover-ab-pill clean", "A/B胜出·待换"));
+        } else if (qc.abVerdict === "keep_old") {
+          corner.append(node("span", "cover-ab-pill warn", "保留旧图"));
+        } else if (qc.ok === true) {
+          corner.append(node("span", "cover-ab-pill clean", "未替换·过审"));
+        } else if (qc.ok === false) {
+          corner.append(node("span", `cover-ab-pill ${qc.score != null && qc.score >= 7 ? "warn" : "fail"}`, "未替换·拦截"));
+        }
+        if (corner.childNodes.length) wrap.append(corner);
+      }
+      fig.append(wrap);
     } else {
       fig.classList.add("missing");
     }
     let cap;
     if (generic) cap = which === "hd" && row.done ? `${col.label} · ${row.tier}` : available ? col.label : `${col.label} · ${row.done ? "无" : "排队中"}`;
     else cap = which === "old" ? `原有 ${stamp(row.old_time)}`
-      : row.done ? `新算法 ${stamp(row.new_time)}${row.tier ? ` · ${row.tier}` : ""}${row.borrowed ? ` · 借自《${row.borrowed}》` : ""}` : "新算法 · 排队中";
-    fig.append(node("figcaption", "", cap));
+      : row.done ? `新算法 ${stamp(row.new_time)}${row.tier ? ` · ${row.tier}` : ""}${row.borrowed ? ` · 借自《${row.borrowed}》` : ""}` : "新算法 · 未出图/排队中";
+    const fc = node("figcaption", "", cap);
+    fc.title = cap;
+    fig.append(fc);
     return fig;
   }
 
@@ -144,16 +216,55 @@
     if (!shows.includes(show)) show = "";
     showSelect.value = show;
     showLabel.hidden = shows.length < 2;
-    const rows = data.items.filter(r => !show || r.show === show);
+
+    const byShow = data.items.filter(r => !show || r.show === show);
+    const counts = { all: byShow.length, replaced: 0, ab_replace: 0, ab_keep: 0, clean_unreplaced: 0, warn_high: 0, warn_low: 0, pending: 0 };
+    const qcMap = new Map();
+    for (const r of byShow) {
+      const q = parseQc(r);
+      qcMap.set(r.index, q);
+      if (q.bucket in counts) counts[q.bucket] += 1;
+    }
+    const filterOpts = [
+      ["all", `全部（${counts.all}）`],
+      ["replaced", `✓ 已替换上线（${counts.replaced}）`],
+      ...(counts.ab_replace || counts.ab_keep ? [
+        ["ab_replace", `A/B 胜出 · 待替换（${counts.ab_replace}）`],
+        ["ab_keep", `A/B 保留旧图（${counts.ab_keep}）`],
+      ] : []),
+      ...(counts.clean_unreplaced ? [["clean_unreplaced", `未替换 · 洁净过审（${counts.clean_unreplaced}）`]] : []),
+      ...(counts.warn_high ? [["warn_high", `未替换 · 高分待微调 7–9分（${counts.warn_high}）`]] : []),
+      ...(counts.warn_low ? [["warn_low", `未替换 · 低分拦截 ≤6分（${counts.warn_low}）`]] : []),
+      ["pending", `未出图（${counts.pending}）`],
+    ];
+    filterSelect.replaceChildren(...filterOpts.map(([v, t]) => {
+      const o = node("option", "", t);
+      o.value = v;
+      return o;
+    }));
+    if (!filterOpts.some(([v]) => v === qcFilter)) qcFilter = "all";
+    filterSelect.value = qcFilter;
+
+    let rows = byShow.filter(r => qcFilter === "all" || qcMap.get(r.index)?.bucket === qcFilter);
+    if (sortMode === "score_desc") {
+      rows = [...rows].sort((a, b) => (qcMap.get(b.index)?.score ?? -1) - (qcMap.get(a.index)?.score ?? -1) || a.index - b.index);
+    } else if (sortMode === "score_asc") {
+      rows = [...rows].sort((a, b) => (qcMap.get(a.index)?.score ?? 99) - (qcMap.get(b.index)?.score ?? 99) || a.index - b.index);
+    } else if (sortMode === "replaced_first") {
+      rows = [...rows].sort((a, b) => Number(Boolean(b.replaced)) - Number(Boolean(a.replaced)) || (qcMap.get(b.index)?.score ?? -1) - (qcMap.get(a.index)?.score ?? -1) || a.index - b.index);
+    }
+
     title.textContent = `封面选帧优化 · ${data.name ? `${data.name} · ` : ""}${data.id}${isFrames() ? "" : " · FIBO 风格实验"}`;
     note.textContent = data.note ? `${isFrames() ? "算法" : "实验"}：${data.note}` : "";
     perRow = rowByKind[data.kind] || (isFrames() ? "4" : "2");
     rowSelect.value = perRow;
-    status.textContent = `已完成 ${data.done} / ${data.total} 首` + (show ? `；当前场次 ${rows.length} 首` : "");
+    const repTotal = data.replaced_count ?? data.items.filter(r => r.replaced).length;
+    status.textContent = `已出图 ${data.done} / ${data.total} 首 · 已替换上线 ${repTotal} 首` + (rows.length !== data.total ? ` · 当前筛选 ${rows.length} 首` : "");
     grid.style.setProperty("--per-row", perRow);
     visible = rows.filter(r => r.done);
     grid.replaceChildren(...rows.map(row => {
-      const card = node("article", "cover-ab-card");
+      const qc = qcMap.get(row.index) || parseQc(row);
+      const card = node("article", `cover-ab-card${row.replaced ? " is-replaced" : ""}`);
       const h = node("h3", "", `${String(row.index + 1).padStart(3, "0")}  ${row.artist} · ${row.title}`);
       h.title = `${row.artist} · ${row.title}`;
       const headRow = node("div", "cover-ab-card-head");
@@ -165,15 +276,47 @@
         more.addEventListener("click", () => openDialog(row));
         headRow.append(more);
       }
-      const sub = node("p", "cover-ab-show", row.show);
+      const metaRow = node("div", "cover-ab-meta-row");
+      metaRow.append(node("span", "cover-ab-show-name", row.show));
+      if (!row.done) {
+        metaRow.append(node("span", "cover-ab-tag muted", "未出图"));
+      } else {
+        if (qc.score != null) {
+          const scCls = qc.ok === true ? "pass" : qc.score >= 7 ? "warn" : "fail";
+          metaRow.append(node("span", `cover-ab-tag ${scCls}`, `QC ${qc.score}/10`));
+        }
+        if (row.replaced) {
+          const liveTag = node("span", "cover-ab-tag live", `✓ 已上线${row.replaced_bvid ? ` ${row.replaced_bvid}` : ""}`);
+          if (row.replaced_at) liveTag.title = `上线时间：${row.replaced_at}`;
+          metaRow.append(liveTag);
+        } else if (qc.abVerdict === "replace") {
+          metaRow.append(node("span", "cover-ab-tag clean", "A/B胜出 · 待替换"));
+        } else if (qc.abVerdict === "keep_old") {
+          metaRow.append(node("span", "cover-ab-tag warn", "A/B保留旧图"));
+        } else if (qc.ok === true) {
+          metaRow.append(node("span", "cover-ab-tag clean", "未替换 · 洁净过审"));
+        } else if (qc.ok === false) {
+          metaRow.append(node("span", `cover-ab-tag ${qc.score != null && qc.score >= 7 ? "warn" : "fail"}`, "未替换 · 待微调"));
+        }
+      }
       const pair = node("div", "cover-ab-pair");
       pair.style.setProperty("--cols", columns().length);
-      pair.append(...columns().map(col => figure(row, col)));
+      pair.append(...columns().map(col => figure(row, col, qc)));
       if (row.done) {
         pair.classList.add("clickable");
         pair.addEventListener("click", () => openDialog(row));
       }
-      card.append(headRow, sub, pair);
+      card.append(headRow, metaRow, pair);
+      if (row.done && qc.abReason) {
+        const abCls = qc.abVerdict === "replace" ? "pass" : "warn";
+        const abLine = node("p", `cover-ab-qc-issue ${abCls}`, `${qc.abVerdict === "replace" ? "A/B胜出" : "保留旧图"}：${qc.abReason}`);
+        abLine.title = qc.abReason;
+        card.append(abLine);
+      } else if (row.done && qc.issue) {
+        const iss = node("p", `cover-ab-qc-issue ${qc.score != null && qc.score >= 7 ? "warn" : "fail"}`, `拦截原因：${qc.issue}`);
+        iss.title = qc.issue;
+        card.append(iss);
+      }
       if (row.reason) {
         const reason = node("p", "cover-ab-reason", row.reason);
         reason.title = row.reason;
@@ -261,8 +404,13 @@
   async function openDialog(row) {
     current = row;
     const seq = ++openSeq;
+    const qc = parseQc(row);
+    const liveStr = row.replaced
+      ? `✓ 已替换上线 ${row.replaced_bvid || ""}${row.replaced_at ? `（${row.replaced_at.slice(0, 16).replace("T", " ")}）` : ""}`
+      : (qc.ok === true ? "未替换（洁净过审）" : "未替换（待微调拦截）");
+    const scStr = qc.score != null ? ` · QC ${qc.score}/10` : "";
     dTitle.textContent = `${String(row.index + 1).padStart(3, "0")}  ${row.artist} · ${row.title}`;
-    dSub.textContent = `${row.show} · 原有 ${stamp(row.old_time)} → 新算法 ${stamp(row.new_time)}${row.tier ? ` · ${row.tier}` : ""}`;
+    dSub.textContent = `${liveStr}${scStr} · ${row.show} · 原有 ${stamp(row.old_time)} → 新算法 ${stamp(row.new_time)}${row.tier ? ` · ${row.tier}` : ""}`;
     const at = visible.findIndex(r => r.index === row.index);
     dPrev.disabled = at <= 0;
     dNext.disabled = at < 0 || at >= visible.length - 1;
@@ -337,7 +485,7 @@
     const seq = ++dataSeq, id = runId;
     const next = await getJson(`/api/cover_frame_ab/${id}`);
     if (seq !== dataSeq || id !== runId) return;      // 已经切到别的记录
-    const changed = !data || data.id !== next.id || next.done !== data.done || next.total !== data.total;
+    const changed = !data || data.id !== next.id || next.done !== data.done || next.total !== data.total || next.replaced_count !== data.replaced_count;
     data = next;
     if (changed) renderGrid();
   }

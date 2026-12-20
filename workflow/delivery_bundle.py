@@ -58,11 +58,19 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
     from post_bili.upload import generate
 
     directory = concert.song_dir(item)
+    c_info = read_json(concert.info, {}) or {}
     draft = read_json(directory / "post_draft.json", {})
     paths = paths if paths is not None else posting_paths(directory)
     if entry is None:
         entry = review.load(concert).get("songs", {}).get(item["name"], {})
     bili = bili_base if bili_base is not None else read_json(directory / "post/bili_upload.json")
+    prev_v2_covers = {}
+    if isinstance(bili, dict):
+        from pathlib import Path
+        for _cf in ("封面16:9", "封面4:3"):
+            _cv = str(bili.get(_cf) or "")
+            if _cv and any(tok in _cv for tok in ("_v2_", "v3all_", "v3_")) and Path(_cv).is_file():
+                prev_v2_covers[_cf] = _cv
     if bili is None:
         real = (directory / "post").resolve().parent
         if (directory / "post_draft.json").exists() or (directory / "post" / (directory.name + ".json")).exists():
@@ -80,6 +88,10 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
     for field, key in (("标题", "title"), ("简介", "intro"), ("标签", "tags")):
         if key in entry:
             bili[field] = entry[key]
+    sj_info = read_json(directory / "song.json", {}) or {}
+    if c_info.get("empty_desc") or sj_info.get("empty_desc"):
+        bili["简介"] = ""
+        bili["极简模式"] = True
     if "简介" in bili:
         bili["简介字符数"] = len(bili["简介"])
     posting_draft, event, artist = posting_inputs(concert, item, draft)
@@ -88,11 +100,16 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
     dy = submission(posting_draft, event, artist)
     from workflow.ai_cover import confirmed_cover_copy
     from workflow.templates import relayout_cover_text
-    try:
-        cover_subtitle = relayout_cover_text(confirmed_cover_copy(concert, item))
-    except ValueError:
-        # A draft can be reviewed before its cover credit has been completed.
-        cover_subtitle = None
+    if "cover_subtitle_override" in sj_info and sj_info["cover_subtitle_override"] is not None:
+        cover_subtitle = str(sj_info["cover_subtitle_override"]).strip()
+    elif "cover_subtitle_override" in c_info and c_info["cover_subtitle_override"] is not None:
+        cover_subtitle = str(c_info["cover_subtitle_override"]).strip()
+    else:
+        try:
+            cover_subtitle = relayout_cover_text(confirmed_cover_copy(concert, item))
+        except ValueError:
+            # A draft can be reviewed before its cover credit has been completed.
+            cover_subtitle = None
     dy["cover_subtitle"] = cover_subtitle
     selected = read_json(directory / "vertical/selected.json", {}).get("cover")
     dy.update(paths["douyin"], selected_cover=cover_attachment(directory, selected))
@@ -123,6 +140,9 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
                     filename = cover.get(attr)
                     bili[key] = str((directory / filename).resolve()) if filename else None
         for ratio, field in (("16x9", "封面16:9"), ("4x3", "封面4:3")):
+            if field in prev_v2_covers:
+                bili[field] = prev_v2_covers[field]
+                continue
             if ("bili-ai", ratio) in released:
                 bili[field] = str(released["bili-ai", ratio])
             bili[field] = cover_path(directory, bili.get(field), "bili", ratio)
@@ -138,6 +158,9 @@ def submission_records(concert, item, *, paths=None, entry=None, bili_base=None)
         bili["制作机器"] = details.pop("render_host")
         bili["制作记录"] = details
         bili["歌手中文昵称"] = dy.get("nicknames_zh", [])
+        up_comment = entry.get("up_comment") or draft.get("up_comment") or source.get("up_comment") or bili.get("UP主评论")
+        if up_comment:
+            bili["UP主评论"] = str(up_comment).strip()
     return {"bilibili": bili, "douyin": dy}
 
 

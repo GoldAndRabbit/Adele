@@ -37,7 +37,11 @@ class CoverRelayoutTests(unittest.TestCase):
         return c,item,ai,plan
 
     def test_structured_copy_keeps_at_most_two_names_and_short_event(self):
-        self.assertEqual(relayout_cover_text(dict(artists=['A','B','C'])), 'A & B等')
+        self.assertEqual(relayout_cover_text(dict(artists=['A', 'B', 'C'], event_short='格莱美')), 'A&B&C 格莱美')
+        self.assertEqual(relayout_cover_text(dict(artists=['The Weeknd', 'Ariana Grande'], event_short='MV')), '盆栽&A妹 MV')
+        self.assertEqual(relayout_cover_text(dict(artists=['Rihanna', 'Drake', 'Kendrick Lamar', 'Future'], event_short='格莱美')), '日日&公鸭&喇嘛&未来小子 格莱美')
+        self.assertEqual(relayout_cover_text(dict(artists=['A', 'B', 'C', 'D', 'E'], event_short='格莱美')), 'A&B&C等 格莱美')
+        self.assertEqual(relayout_cover_text(dict(artists=['Taylor Swift'], manual_subtitle='')), '')
         self.assertEqual(relayout_cover_text(dict(artists=['Adele'],nickname='阿呆',event_short='帕拉迪姆现场')),
                          '阿呆 Adele 帕拉迪姆现场')
         self.assertEqual(relayout_cover_text(dict(artists=['Louis Dunford'],team='阿森纳')),
@@ -109,7 +113,7 @@ class CoverRelayoutTests(unittest.TestCase):
             write_json(ai/'masters.json',[master])
             with patch('workflow.ai_cover.make_cover.compose',side_effect=lambda frame,args:args.subtitle):
                 write_json(c.song_dir(item)/'song.json',dict(cover_subtitle='旧署名'))
-                self.assertEqual(branded_cover(c,item,Image.new('RGB',(16,9))),'A & B')
+                self.assertEqual(branded_cover(c,item,Image.new('RGB',(16,9))),'A&B')
                 write_json(c.song_dir(item)/'song.json',dict(cover_subtitle='人工新署名'))
                 self.assertEqual(branded_cover(c,item,Image.new('RGB',(16,9))),'人工新署名')
 

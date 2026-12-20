@@ -5,6 +5,7 @@ Only public video metadata is requested; no videos are downloaded.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import time
@@ -28,10 +29,26 @@ CHANNELS = [
     ('BillieEilish', 'Billie Eilish'), ('ArianaGrande', 'Ariana Grande'),
     ('BLACKPINK', 'BLACKPINK'), ('sza', 'SZA'),
     ('sabrinacarpenter', 'Sabrina Carpenter'), ('ChappellRoan', 'Chappell Roan'),
-    ('LinkinPark', 'Linkin Park'),
+    ('LinkinPark', 'Linkin Park'), ('oliviadean', 'Olivia Dean'),
+    ('RAYEofficial', 'RAYE'),
 ]
 LIMIT = 25
 SOURCE_LIMIT = 50
+# Per-channel overrides: (selection_limit, source_scan_limit)
+ARTIST_TARGETS = {
+    'oliviadean': (40, 100),
+    'OliviaRodrigo': (40, 100),
+    'BTS': (40, 100),
+    'TheWeeknd': (40, 100),
+    'BLACKPINK': (40, 100),
+    'LadyGaga': (40, 100),
+    'TaylorSwift': (40, 100),
+    'RAYEofficial': (40, 100),
+    'KatyPerry': (40, 100),
+    'ArianaGrande': (40, 100),
+    'Shakira': (40, 100),
+    'adele': (40, 100),
+}
 MIN_DURATION_SECONDS = 120
 NON_SONG = re.compile(
     r'\b(interview|behind the scenes|behind-the-scenes|making of|making the|'
@@ -41,7 +58,16 @@ NON_SONG = re.compile(
 
 # Audio uploads whose channel titles omit the Audio label.
 AUDIO_VIDEO_IDS = {'V2G8ESoDXm8', 'zSLLyBci-EI'}
-NON_SONG_VIDEO_IDS = {'xR55tIcWNVg'}  # Chappell Roan: documentary episode
+NON_SONG_VIDEO_IDS = {
+    'xR55tIcWNVg',  # Chappell Roan: documentary episode
+    'eqKL3vES8bo',  # Adele: ASK:REPLY Q&A
+    'QKAQ4baruqc',  # Adele's 21: The Inspiration - Part 1
+    '-PgQ6JP8zxg',  # Adele's 21: The Inspiration - Part 2
+    'Q_cJ6avcJQk',  # Adele's 21: The Inspiration - Part 3
+    'C6qBhiyNvAs',  # Adele's 21: The Inspiration - Part 4
+    'ubNrGlGbH3Y',  # Adele "Live From Royal Albert Hall" | Fan Reactions
+    '1tipEikJcik',  # Adele's Celebrity Youtube Playlist
+}
 LYRIC_OR_AUDIO = re.compile(r'\b(?:lyrics?|audio)\b|歌詞|歌词|리릭|오디오', re.I)
 
 
@@ -55,15 +81,15 @@ def exclusion_reason(video):
     return None
 
 
-def select_videos(videos):
+def select_videos(videos, limit=LIMIT, source_limit=SOURCE_LIMIT):
     selected, excluded = [], []
-    for video in videos[:SOURCE_LIMIT]:
+    for video in videos[:source_limit]:
         video.pop('exclusion_reason', None)
         reason = exclusion_reason(video)
         if reason:
             video['exclusion_reason'] = reason
             excluded.append(video)
-        elif len(selected) < LIMIT:
+        elif len(selected) < limit:
             selected.append(video)
     return selected, excluded
 
@@ -118,8 +144,11 @@ def parse_videos(response):
     return videos
 
 
-def fetch_artist(channel):
+def fetch_artist(channel, *, selection_limit=None, source_limit=None):
     handle, name = channel
+    default_limit, default_source = ARTIST_TARGETS.get(handle, (LIMIT, SOURCE_LIMIT))
+    target_limit = selection_limit if selection_limit is not None else default_limit
+    scan_limit = source_limit if source_limit is not None else default_source
     url = f'https://www.youtube.com/@{handle}/videos'
     session = requests.Session()
     page = session.get(url, params={'hl': 'en'}, timeout=60)
@@ -145,6 +174,7 @@ def fetch_artist(channel):
     assert any(d.get('chipViewModel', {}).get('text') == 'Popular' and d['chipViewModel'].get('selected') for d in walk(popular)), 'Popular selection not confirmed'
     videos = []
     seen = set()
+    exhausted = False
     while True:
         for video in parse_videos(popular):
             if video['video_id'] in seen:
@@ -152,12 +182,13 @@ def fetch_artist(channel):
             seen.add(video['video_id'])
             video['rank'] = len(videos) + 1
             videos.append(video)
-        if len(videos) >= SOURCE_LIMIT:
+        if len(videos) >= scan_limit:
             break
         continuation = next((d['continuationItemRenderer'].get('continuationEndpoint', {})
                              .get('continuationCommand', {}).get('token')
                              for d in walk(popular) if 'continuationItemRenderer' in d), None)
         if not continuation:
+            exhausted = True
             break
         time.sleep(2)
         response = session.post('https://www.youtube.com/youtubei/v1/browse', json={
@@ -165,22 +196,23 @@ def fetch_artist(channel):
         }, timeout=60)
         response.raise_for_status()
         popular = response.json()
-    videos = videos[:SOURCE_LIMIT]
-    if len(videos) < SOURCE_LIMIT:
-        raise ValueError(f'{name}: expected {SOURCE_LIMIT} Popular videos, got {len(videos)}')
-    selected, excluded = select_videos(videos)
-    print(f'{name}: scanned {len(videos)}, selected {len(selected)}, excluded {len(excluded)}', flush=True)
+    videos = videos[:scan_limit]
+    if not videos or (len(videos) < scan_limit and not exhausted):
+        raise ValueError(f'{name}: expected {scan_limit} Popular videos, got {len(videos)}')
+    actual_scan = len(videos)
+    selected, excluded = select_videos(videos, limit=target_limit, source_limit=actual_scan)
+    print(f'{name}: scanned {actual_scan}, selected {len(selected)}, excluded {len(excluded)}', flush=True)
     for video in selected:
         print(f"  {video['rank']:2} {video['title']} | {video['duration']}", flush=True)
-    return dict(id=handle, name=name, channel_url=url, popular_limit=SOURCE_LIMIT,
-                selection_limit=LIMIT, source_videos=videos,
+    return dict(id=handle, name=name, channel_url=url, popular_limit=actual_scan,
+                selection_limit=target_limit, source_videos=videos,
                 videos=selected, excluded_videos=excluded)
 
 
-def fetch_with_retry(channel):
+def fetch_with_retry(channel, *, selection_limit=None, source_limit=None):
     for attempt in range(3):
         try:
-            return fetch_artist(channel)
+            return fetch_artist(channel, selection_limit=selection_limit, source_limit=source_limit)
         except (requests.RequestException, IndexError, StopIteration) as error:
             if attempt == 2:
                 raise
@@ -188,16 +220,54 @@ def fetch_with_retry(channel):
             time.sleep(10 * (attempt + 1))
 
 
-def main():
+def merge_artists(existing_artists, updated_artists, channels=CHANNELS):
+    """Merge refreshed artist snapshots while preserving configured CHANNELS ordering."""
+    by_id = {artist['id']: artist for artist in existing_artists}
+    for artist in updated_artists:
+        by_id[artist['id']] = artist
+    ordered = [by_id.pop(handle) for handle, _ in channels if handle in by_id]
+    ordered.extend(by_id.values())
+    return ordered
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--artists', nargs='+', help='Only refresh specified channel handles and merge into snapshot')
+    parser.add_argument('--limit', type=int, help='Override target song count per artist')
+    parser.add_argument('--source-limit', type=int, help='Override Popular scan depth per artist')
+    parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parents[1] / 'web' / 'selection-library.json')
+    args = parser.parse_args(argv)
+
+    targets = CHANNELS
+    if args.artists:
+        wanted = {item.casefold() for item in args.artists}
+        targets = [ch for ch in CHANNELS if ch[0].casefold() in wanted or ch[1].casefold() in wanted]
+        if not targets:
+            raise SystemExit(f'No matching channels in CHANNELS for {args.artists}')
+
     with ThreadPoolExecutor(max_workers=4) as pool:
-        artists = list(pool.map(fetch_with_retry, CHANNELS))
-    snapshot = dict(fetched_date=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat(),
-                    sort='Popular', popular_limit=SOURCE_LIMIT, selection_limit=LIMIT, min_duration_seconds=MIN_DURATION_SECONDS, artists=artists)
-    output = Path(__file__).resolve().parents[1] / 'web' / 'selection-library.json'
+        fetched = list(pool.map(
+            lambda ch: fetch_with_retry(ch, selection_limit=args.limit, source_limit=args.source_limit),
+            targets,
+        ))
+
+    output = args.output
+    existing = json.loads(output.read_text()) if args.artists and output.exists() else {}
+    artists = merge_artists(existing.get('artists', []), fetched) if existing else fetched
+    fetched_date = datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    snapshot = dict(
+        fetched_date=fetched_date,
+        sort='Popular',
+        popular_limit=existing.get('popular_limit', SOURCE_LIMIT) if existing else (args.source_limit or SOURCE_LIMIT),
+        selection_limit=existing.get('selection_limit', LIMIT) if existing else (args.limit or LIMIT),
+        min_duration_seconds=MIN_DURATION_SECONDS,
+        artists=artists,
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix('.tmp')
     temporary.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + '\n')
     temporary.replace(output)
-    print(f'Saved {sum(len(a["videos"]) for a in artists)} songs to {output}')
+    print(f'Saved {sum(len(a["videos"]) for a in artists)} songs ({len(artists)} artists) to {output}')
 
 
 if __name__ == '__main__':

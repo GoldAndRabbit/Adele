@@ -40,11 +40,13 @@ TEXT_Y = 0.82  # 副标题基线最低位置（占画面高度），所有景别
 
 FONTS = {
     "cjk_sc": ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+    "cjk_ko": ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 16),            # Apple SD Gothic Neo Heavy
     "sans": ("/System/Library/Fonts/Avenir Next.ttc", 8),                    # Avenir Next Heavy
     "gill": ("/System/Library/Fonts/Supplemental/GillSans.ttc", 1),          # Gill Sans Bold（Bzrp 那种）
     "serif": ("/System/Library/Fonts/Supplemental/Georgia Bold.ttf", 0),     # 衬线（Man of the Year 那种）
     "cjk": ("/System/Library/Fonts/ヒラギノ角ゴシック W8.ttc", 0),            # 默认标题字体（中日英通用）
     "sub": ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),             # 宋体 Black，副标题
+    "sub_bold": ("/System/Library/Fonts/Supplemental/Songti.ttc", 1),         # 宋体 Bold，补 Black 缺字
     "badge": ("/System/Library/Fonts/Avenir Next.ttc", 8),
 }
 CJK_RE = re.compile(r"[぀-ヿ㐀-鿿]")
@@ -53,6 +55,18 @@ CJK_RE = re.compile(r"[぀-ヿ㐀-鿿]")
 def font(key, size):
     path, idx = FONTS[key]
     return ImageFont.truetype(path, size, index=idx)
+
+
+def cover_title_font_key(text, preferred="cjk"):
+    if regex.search(r"\p{Script=Hangul}", text):
+        return "cjk_ko"
+    if preferred == "cjk":
+        probe = font("cjk", 64)
+        missing = bytes(probe.getmask(chr(0x10FFFF)))
+        runs = (cluster for cluster in regex.findall(r"\X", text) if not _EMOJI.search(cluster))
+        if any(not char.isspace() and bytes(probe.getmask(char)) == missing for run in runs for char in run):
+            return "cjk_sc"
+    return preferred
 
 
 # ---------------------------------------------------------------- 选帧
@@ -920,6 +934,46 @@ def load_image(path, mode, work):
 _EMOJI = regex.compile(r"\p{Emoji_Presentation}|\ufe0f|\u20e3")
 
 
+@lru_cache(maxsize=256)
+def songti_missing_chars(text):
+    black, bold = font("sub", 48), font("sub_bold", 48)
+    missing_black = bytes(black.getmask(chr(0x10FFFF)))
+    missing_bold = bytes(bold.getmask(chr(0x10FFFF)))
+    return {char for char in set(text) if not char.isspace()
+            and bytes(black.getmask(char)) == missing_black and bytes(bold.getmask(char)) != missing_bold}
+
+
+def cover_font_runs(text, face):
+    if (face.path, face.index) != FONTS["sub"]:
+        return []
+    missing = songti_missing_chars(text)
+    if not missing:
+        return []
+    fallback = font("sub_bold", face.size)
+    runs = []
+    for cluster in regex.findall(r"\X", text):
+        current = fallback if any(char in missing for char in cluster) else face
+        if runs and runs[-1][1] is current:
+            runs[-1] = (runs[-1][0] + cluster, current)
+        else:
+            runs.append((cluster, current))
+    return runs
+
+
+def cover_text_box(text, face, anchor="ms"):
+    runs = cover_font_runs(text, face)
+    if not runs:
+        return face.getbbox(text, anchor=anchor)
+    offset = -sum(fnt.getlength(value) for value, fnt in runs) / 2 if anchor == "ms" else 0
+    boxes = []
+    for value, fnt in runs:
+        left, top, right, bottom = fnt.getbbox(value, anchor="ls")
+        boxes.append((offset + left, top, offset + right, bottom))
+        offset += fnt.getlength(value)
+    return (math.floor(min(box[0] for box in boxes)), min(box[1] for box in boxes),
+            math.ceil(max(box[2] for box in boxes)), max(box[3] for box in boxes))
+
+
 @lru_cache(maxsize=128)
 def color_symbol(cluster):
     face = ImageFont.truetype("/System/Library/Fonts/Apple Color Emoji.ttc", 160)
@@ -960,17 +1014,28 @@ def draw_text(canvas, xy, text, fnt, fill=(255, 255, 255), stroke=0.06, anchor="
         return
     sw = max(2, int(fnt.size * stroke))
     shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).text((xy[0] + sw, xy[1] + sw * 1.5), text, font=fnt, fill=(0, 0, 0, 200),
-                                anchor=anchor, stroke_width=sw, stroke_fill=(0, 0, 0, 200))
+    shadow_draw = ImageDraw.Draw(shadow)
+    ink = ImageDraw.Draw(canvas)
+    runs = cover_font_runs(text, fnt)
+    x, baseline = xy
+    if runs and anchor == "ms":
+        x -= sum(face.getlength(value) for value, face in runs) / 2
+    anchor = "ls" if runs else anchor
+    placements = []
+    for value, face in runs or [(text, fnt)]:
+        shadow_draw.text((x + sw, baseline + sw * 1.5), value, font=face, fill=(0, 0, 0, 200),
+                         anchor=anchor, stroke_width=sw, stroke_fill=(0, 0, 0, 200))
+        placements.append((x, value, face))
+        x += face.getlength(value)
     canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(sw * 1.2)))
-    ImageDraw.Draw(canvas).text(xy, text, font=fnt, fill=fill, anchor=anchor,
-                                stroke_width=sw, stroke_fill=(20, 20, 24))
+    for x, value, face in placements:
+        ink.text((x, baseline), value, font=face, fill=fill, anchor=anchor, stroke_width=sw, stroke_fill=(20, 20, 24))
 
 
 def ink_width(text, fnt, tracking=0):
     if _EMOJI.search(text):
         return sum(w for _, w in symbol_runs(text, fnt)) + tracking * max(0, len(text)-1)
-    w = fnt.getbbox(text, anchor="ls")
+    w = cover_text_box(text, fnt, anchor="ls")
     return (w[2] - w[0]) + tracking * max(0, len(text) - 1)
 
 
@@ -988,11 +1053,11 @@ def fit_width(text, key, target_w, max_size):
 
 def compact_credit_layout(title, subtitle, title_key, width, height, bottom_fraction=None,
                           *, faces=(), protected_boxes=(), requested_offset=None, review=None,
-                          single_line_title=False):
+                          single_line_title=False, title_height_limit=.22, safe_margin_px=0):
     """Fit by visible ink and anchor the credit block above the bottom safe margin."""
     edge = min(width, height)
     target = int(width * .89)
-    limit = round(edge * .22)
+    limit = round(edge * title_height_limit)
     lines = [title]
     tf = fit_width(title, title_key, target, limit)
     words = re.findall(r"[\w]+(?:[.’'\-][\w]+)*", title)
@@ -1032,7 +1097,7 @@ def compact_credit_layout(title, subtitle, title_key, width, height, bottom_frac
     ink = [tf.getbbox(line, anchor="ms") for line in lines]
     if subtitle:
         sf = fit_width(subtitle, "sub", target, cover_credit_font_size(width, height))
-        box = sf.getbbox(subtitle, anchor="ms")
+        box = cover_text_box(subtitle, sf)
         placements.append((subtitle, sf, bottom - box[3], .045, 0))
         bottom -= box[3] - box[1] + round(edge * .020)
     for line, box in reversed(list(zip(lines, ink))):
@@ -1041,15 +1106,15 @@ def compact_credit_layout(title, subtitle, title_key, width, height, bottom_frac
     placements = list(reversed(placements))
     return position_credit_block(placements, width, height, len(lines), faces=faces,
                                  protected_boxes=protected_boxes, requested_offset=requested_offset,
-                                 review=review)
+                                 review=review, safe_margin_px=safe_margin_px)
 
 
 def position_credit_block(placements, width, height, title_lines, *, faces=(),
-                          protected_boxes=(), requested_offset=None, review=None):
+                          protected_boxes=(), requested_offset=None, review=None, safe_margin_px=0):
     """Shift only to improve protected-area clearance; reserve the bottom 15%."""
     def bounds(entry):
         text, face, baseline, stroke, tracking = entry
-        left, top, right, bottom = face.getbbox(text, anchor="ms")
+        left, top, right, bottom = cover_text_box(text, face)
         # Outline, shadow displacement and three blur radii; keep this whole
         # visible envelope out of the platform's lower overlay area.
         pad = math.ceil(max(2, int(face.size * stroke)) * 6.1)
@@ -1064,8 +1129,9 @@ def position_credit_block(placements, width, height, title_lines, *, faces=(),
                    for left, top, right, bottom in boxes for x, y, w, h in protected)
 
     safe_bottom = round(height * COVER_CREDIT_SAFE_BOTTOM)
-    correction = min(0, safe_bottom - max(box[3] for box in boxes))
-    available = max(0, safe_bottom-max(box[3] for box in boxes)-correction)
+    limit = safe_bottom - safe_margin_px
+    correction = min(0, limit - max(box[3] for box in boxes))
+    available = max(0, limit-max(box[3] for box in boxes)-correction)
     scale = height / 1080
     cap = round(max(COVER_CREDIT_SHIFTS) * scale)
     offset = correction
@@ -1088,11 +1154,48 @@ def position_credit_block(placements, width, height, title_lines, *, faces=(),
         review.update(title_lines=title_lines, subtitle_font=placements[-1][1].size,
                       target_subtitle_font=cover_credit_font_size(width, height),
                       offset_px=offset, requested_offset_1080=requested_offset, reason=reason,
-                      safe_bottom_px=safe_bottom, protected_overlap=overlap(offset),
+                      safe_bottom_px=safe_bottom,
+                      ink_bottom_px=math.ceil(max(box[3] for box in boxes)+offset),
+                      ink_rects=[[left, top+offset, right, bottom+offset] for left,top,right,bottom in boxes],
+                      protected_overlap=overlap(offset),
                       needs_visual_review=(overlap(offset) > 0 or
                           placements[-1][1].size < cover_credit_font_size(width, height)))
     return [(text, face, baseline+offset, stroke, tracking)
             for text, face, baseline, stroke, tracking in placements]
+
+
+def repair_credit_layout(title, subtitle, title_key, width, height, *, faces=(), protected_boxes=(),
+                         brand_box=None, review=None, preferred_bottom=None):
+    """Try smaller title and alternate vertical positions without shrinking the credit line."""
+    best = None
+    # 自动避让只允许在画面下半区微调，禁止把标题推到顶部撞台标或贴顶边；
+    # 仅显式传入 preferred_bottom（如静态专辑封面避开原字）时才尝试顶部位置。
+    bottoms = (.78, .82, .73, .68, .61)
+    if preferred_bottom is not None:
+        bottoms = (preferred_bottom, *bottoms)
+    for title_limit in (.17, .14, .11, .09):
+        for bottom in bottoms:
+            measured = {}
+            rows = compact_credit_layout(title, subtitle, title_key, width, height, bottom,
+                faces=faces, protected_boxes=protected_boxes, review=measured, single_line_title=True,
+                title_height_limit=title_limit, safe_margin_px=round(height*.015))
+            if bottom == preferred_bottom and any(box[1] < 0 for box in measured['ink_rects']):
+                continue
+            obscured_brand = 0
+            if brand_box:
+                x,y,w,h = brand_box
+                obscured_brand = sum(max(0,min(right,x+w)-max(left,x)) * max(0,min(low,y+h)-max(top,y))
+                                     for left,top,right,low in measured['ink_rects'])
+            score = (obscured_brand, measured['protected_overlap'], -rows[0][1].size, abs(bottom-.78))
+            if best is None or score < best[0]:
+                best = (score, rows, measured)
+            if score[:2] == (0,0) and title_limit == .17:
+                if review is not None:
+                    review.update(measured)
+                return rows
+    if review is not None:
+        review.update(best[2])
+    return best[1]
 
 
 def draw_text_tracked(canvas, cx, y, text, fnt, tracking, stroke):
@@ -1101,17 +1204,18 @@ def draw_text_tracked(canvas, cx, y, text, fnt, tracking, stroke):
         draw_text(canvas, (cx, y), text, fnt, stroke=stroke)
         return
     # Draw the complete line on a small layer so letter spacing costs a single shadow blur.
-    advances = [fnt.getlength(ch) + tracking for ch in text]
-    left = fnt.getbbox(text[0], anchor="ls")[0]
-    right = sum(advances[:-1]) + fnt.getbbox(text[-1], anchor="ls")[2]
-    _, top, _, bottom = fnt.getbbox(text, anchor="ls")
+    chars = [(char, face) for value, face in cover_font_runs(text, fnt) or [(text, fnt)] for char in value]
+    advances = [face.getlength(char) + tracking for char, face in chars]
+    left = chars[0][1].getbbox(chars[0][0], anchor="ls")[0]
+    right = sum(advances[:-1]) + chars[-1][1].getbbox(chars[-1][0], anchor="ls")[2]
+    _, top, _, bottom = cover_text_box(text, fnt, anchor="ls")
     sw = max(2, int(fnt.size * stroke))
     pad = sw * 7
     layer = Image.new("RGBA", (math.ceil(right - left) + 2*pad, bottom - top + 2*pad))
     draw = ImageDraw.Draw(layer)
     x = pad - left
-    for ch, advance in zip(text, advances):
-        draw.text((x, pad - top), ch, font=fnt, anchor="ls", fill="white",
+    for (char, face), advance in zip(chars, advances):
+        draw.text((x, pad - top), char, font=face, anchor="ls", fill="white",
                   stroke_width=sw, stroke_fill=(20, 20, 24))
         x += advance
     shadow = Image.new("RGBA", layer.size)
@@ -1267,13 +1371,7 @@ def compose(frame, a):
             top = round(ch * trim)
             side = round(cw * trim / 2)
             frame = frame.crop((side, top, cw - side, ch)).resize((cw, ch), Image.LANCZOS)
-    title_key = a.title_font or "cjk"  # 中日英标题统一用冬青黑体 W8，和之前的封面一致
-    if title_key == "cjk":
-        probe = font("cjk", 64)
-        missing = bytes(probe.getmask(chr(0x10FFFF)))
-        text_runs = (cluster for cluster in regex.findall(r"\X", a.title) if not _EMOJI.search(cluster))
-        if any(not ch.isspace() and bytes(probe.getmask(ch)) == missing for run in text_runs for ch in run):
-            title_key = "cjk_sc"  # 日文字体缺简体字时使用完整中文字体，避免方框。
+    title_key = cover_title_font_key(a.title, a.title_font or "cjk")
 
     faces = layout_faces(frame)
     shoulder = len(faces) > 0 or a.sub_fit == "natural"
@@ -1344,13 +1442,33 @@ def compose(frame, a):
     compact = getattr(a, "compact_credits", False)
     if compact:
         a.credit_layout_review = {}
-        for line, face, baseline, stroke, tracking in compact_credit_layout(
-                a.title, subtitle, title_key, cw, ch, getattr(a, "credit_bottom_fraction", None),
-                faces=faces if getattr(a, "preserve_artwork", False) else layout_faces(frame),
-                protected_boxes=getattr(a, "credit_protected_boxes", ()),
+        boxes = faces if getattr(a, "preserve_artwork", False) else layout_faces(frame)
+        protected = getattr(a, "credit_protected_boxes", ())
+        center_offset = float(getattr(a, 'credit_center_offset', 0))
+        if not math.isfinite(center_offset) or abs(center_offset) > cw*.08:
+            raise ValueError('封面文字横向位移不得超过画布宽度的 8%')
+        def translated(rect):
+            x, y, w, h = rect
+            return x-center_offset, y, w, h
+        boxes = [translated(rect) for rect in boxes]
+        protected = tuple(translated(rect) for rect in protected)
+        if getattr(a, "repair_credit_layout", False):
+            brand = translated((brand_x - 12, BRAND_Y - 12, lw + 24, badge_bottom - BRAND_Y + 24))
+            placements = repair_credit_layout(a.title, subtitle, title_key, cw, ch,
+                faces=boxes, protected_boxes=(*protected, brand), brand_box=brand, review=a.credit_layout_review,
+                preferred_bottom=getattr(a, "credit_bottom_fraction", None))
+        else:
+            placements = compact_credit_layout(a.title, subtitle, title_key, cw, ch,
+                getattr(a, "credit_bottom_fraction", None), faces=boxes, protected_boxes=protected,
                 requested_offset=getattr(a, "credit_offset_px", None), review=a.credit_layout_review,
-                single_line_title=getattr(a, 'single_line_title', False)):
-            draw_text_tracked(canvas, cw / 2, baseline, line, face, tracking, stroke)
+                single_line_title=getattr(a, 'single_line_title', False))
+        if center_offset:
+            a.credit_layout_review['ink_rects'] = [[left+center_offset, top, right+center_offset, bottom]
+                for left, top, right, bottom in a.credit_layout_review['ink_rects']]
+            if any(left < 0 or right > cw for left, _, right, _ in a.credit_layout_review['ink_rects']):
+                raise ValueError('封面文字横移后超出画布')
+        for line, face, baseline, stroke, tracking in placements:
+            draw_text_tracked(canvas, cw / 2 + center_offset, baseline, line, face, tracking, stroke)
         return canvas.convert("RGB")
     title_stroke = .06
     if getattr(a, 'preserve_artwork', False) and len(a.title) > 35:
@@ -1371,7 +1489,7 @@ def compose(frame, a):
         draw_text(canvas, (cw / 2, title_y), a.title, tf, stroke=title_stroke)
         if subtitle:
             sf = fit_width(subtitle, "sub", int(cw * .90), int(ch * .065))
-            subtitle_y = title_y + tf.getbbox(a.title, anchor="ms")[3] - sf.getbbox(subtitle, anchor="ms")[1] + int(ch * .014)
+            subtitle_y = title_y + tf.getbbox(a.title, anchor="ms")[3] - cover_text_box(subtitle, sf)[1] + int(ch * .014)
             subtitle_y = max(int(ch * .865), subtitle_y)
             draw_text_tracked(canvas, cw / 2, subtitle_y, subtitle, sf, 0, .08)
         return canvas.convert("RGB")
@@ -1400,7 +1518,7 @@ def compose(frame, a):
                 sf, tracking = fit_width(subtitle, "sub", int(cw * 0.90), int(ch * SUB_MIN)), 0.0
         # 标题基线：默认在副标题上方 1.12 个字号；标题有下伸笔画（Liability 的 y、Girl 的 g）时，
         # 按「副标题字顶 + 描边」和「标题下伸 + 描边」实际算，再留一点空，免得压到第二行
-        sub_top = -sf.getbbox(subtitle, anchor="ls")[1] + max(2, int(sf.size * 0.08))
+        sub_top = -cover_text_box(subtitle, sf, anchor="ls")[1] + max(2, int(sf.size * 0.08))
         title_desc = max(0, tf.getbbox(a.title, anchor="ls")[3]) + max(2, int(tf.size * 0.06))
         return tf, sf, tracking, min(sub_y - int(sf.size * 1.12), sub_y - sub_top - title_desc - int(ch * 0.012))
 

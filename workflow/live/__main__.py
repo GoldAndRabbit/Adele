@@ -107,6 +107,16 @@ def main(argv=None):
     audit.add_argument('--report-dir', type=Path)
     serve = commands.add_parser("serve", help="本地审稿页")
     serve.add_argument("--port", type=int, default=8160)
+    full_c = commands.add_parser("full-concert", help="生成或增量刷新完整全篇演唱会预览版（与单曲共享离线时间锚点 + 曲外讲话全量识别）")
+    full_c.add_argument("slug", nargs="?")
+    full_c.add_argument("--queue", type=Path, help="顺序执行多场完整全场预览/交付队列 JSON（如 work/full_concert_queue.json）")
+    full_c.add_argument("--preview", action="store_true", help="完整生成曲外讲话 + 全场双语 ASS + 外盘 1080p 浏览器预览代理（默认行为）")
+    full_c.add_argument("--rebuild-subs", action="store_true", help="仅按最新单曲锚点与曲外讲话秒级重拼全场字幕与章节")
+    full_c.add_argument("--gap-speech", action="store_true", help="仅识别/翻译歌曲之外的讲话与独白并重拼全场字幕")
+    full_c.add_argument("--gaps", help="配合 --gap-speech 仅重跑指定空档编号，逗号分隔（如 0,4,7 或 gap_04）")
+    full_c.add_argument("--deliver", action="store_true", help="将完整全场打包为 B站 4K60 + FLAC + Cover v3 成品并写入 post/bili_upload.json")
+    full_c.add_argument("--pin-comment", action="store_true", help="将完整全场的可点击跳转歌单时间轴发送至评论区第一条并置顶")
+    full_c.add_argument("--force", action="store_true", help="强制重跑未锁定的空档讲话识别与翻译或重压全场成品")
     internal = commands.add_parser("worker", help="内部单曲执行器，由统一调度器调用")
     internal.add_argument("task", type=Path)
     internal.add_argument("--host", required=True)
@@ -121,9 +131,13 @@ def main(argv=None):
         batch, counts = prepare_batch(batch=args.batch, persist=not args.dry_run)
         print(json.dumps(counts, ensure_ascii=False), flush=True)
         if not args.dry_run:
+            from workflow.delivery_config import resolve_remote
             defaults = read_json(ROOT / "delivery_defaults.json", {}).get("worker", {})
-            options = {"remote": "" if args.local else args.remote or defaults.get("remote"),
-                       "key": args.key or defaults.get("key"), "reuse_existing_subtitles": True,
+            key = args.key or defaults.get("key")
+            remote = resolve_remote(args.remote, local=args.local, defaults=defaults, key=key, probe=True)
+            options = {"remote": remote,
+                       "remote_wait_seconds": defaults.get("remote_wait_seconds", 300),
+                       "key": key, "reuse_existing_subtitles": True,
                        "retry_failed": 1, "retry_failed_first": True}
             with awake():
                 result = run_batch(batch, ["subtitles", "preview"], options, resume=args.resume,
@@ -167,6 +181,25 @@ def main(argv=None):
     elif args.command == "audit-caption-boundaries":
         from .caption_boundaries import audit
         audit(Concert(args.slug), args.cut_plan)
+    elif args.command == "full-concert":
+        from workflow.full_concert import run_full_concert, run_full_concert_queue
+        if args.queue:
+            res = run_full_concert_queue(args.queue, deliver=bool(args.deliver), force=bool(args.force))
+        else:
+            if not args.slug:
+                parser.error("full-concert 需要指定场次 slug 或 --queue")
+            only_gaps = [g.strip() for g in args.gaps.split(",") if g.strip()] if args.gaps else None
+            res = run_full_concert(
+                args.slug,
+                preview=(args.preview or (not args.rebuild_subs and not args.gap_speech and not args.deliver and not args.pin_comment)),
+                rebuild_subs_only=bool(args.rebuild_subs),
+                gap_speech_only=bool(args.gap_speech),
+                only_gaps=only_gaps,
+                deliver=bool(args.deliver),
+                pin_comment=bool(args.pin_comment),
+                force=bool(args.force),
+            )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "status":
         path = Path(args.path)
         if not path.is_dir():
@@ -189,13 +222,18 @@ def main(argv=None):
         if args.start is not None and (args.batch or
                 len(args.songs.split(',') if args.songs else Concert(args.slug).song_items()) != 1):
             parser.error('裁剪必须指定单个项目的一首歌，不能应用到整批任务')
+        from workflow.delivery_config import resolve_remote
         defaults = read_json(ROOT / "delivery_defaults.json", {}).get("worker", {})
         options = {key: value for key, value in vars(args).items()
                    if key not in {"command", "slug", "batch", "after_batch", "first", "to", "dry_run", "local"}}
-        options["remote"] = "" if args.local else args.remote or (read_json(args.batch / "queue.json", {}).get("remote") if args.batch else None) or defaults.get("remote")
-        options["key"] = args.key or defaults.get("key", "~/.ssh/adele_render_worker")
+        batch_remote = read_json(args.batch / "queue.json", {}).get("remote") if args.batch else None
+        key = args.key or defaults.get("key", "~/.ssh/adele_render_worker")
+        options["key"] = key
+        options["remote"] = resolve_remote(args.remote, batch_remote, local=args.local, defaults=defaults,
+                                           key=key, probe=not args.dry_run)
+        options["remote_wait_seconds"] = defaults.get("remote_wait_seconds", 300)
         options["model"] = args.model or defaults.get("model")
-        options["cover_remote_config"] = args.cover_remote_config or defaults.get("cover_remote_config")
+        options["cover_remote_config"] = (args.cover_remote_config or defaults.get("cover_remote_config")) if options["remote"] else args.cover_remote_config
         options["songs"] = args.songs.split(",") if args.songs else None
         options["wait_for_dispatch"] = bool(args.after_batch or args.wait_for_dispatch)
         if args.dry_run:

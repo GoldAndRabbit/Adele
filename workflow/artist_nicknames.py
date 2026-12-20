@@ -8,9 +8,22 @@ NICKNAMES = {
     'Eminem': ('姆爷',), 'Adele': ('阿呆',), 'Sabrina Carpenter': ('匠妹',),
     'Lady Gaga': ('嘎嘎',), 'Ed Sheeran': ('黄老板',), 'Justin Timberlake': ('贾老板',),
     'Bruno Mars': ('火星哥',), 'Rihanna': ('日日',), 'John Legend': ('传奇哥',),
-    'The Weeknd': ('盆栽哥',), 'Billie Eilish': ('碧梨',), 'Sam Smith': ('骚姆',),
+    'The Weeknd': ('盆栽',), 'Billie Eilish': ('碧梨',), 'Sam Smith': ('骚姆',),
     'Harry Styles': ('哈卷',), 'One Direction': ('小破团',), 'Beyoncé': ('Bee姐',),
     'Kendrick Lamar': ('喇嘛',), 'Imagine Dragons': ('梦龙',), 'Justin Bieber': ('B宝',),
+    'Chappell Roan': ('插排',), 'Ariana Grande': ('A妹',),
+    'Drake': ('公鸭',), 'Nicki Minaj': ('麻辣鸡',), 'Future': ('未来小子',),
+    'Daft Punk': ('蠢朋克',), 'Kanye West': ('侃爷',), 'Snoop Dogg': ('狗爷',),
+    'Dr. Dre': ('德瑞博士',), '50 Cent': ('五角',), 'Lana Del Rey': ('打雷姐',),
+    'Post Malone': ('马龙',), 'Calvin Harris': ('高富帅',), 'Bad Bunny': ('坏痞兔',),
+    'BLACKPINK': ('粉墨',), 'BTS': ('防弹少年团',), 'OneRepublic': ('共和时代',),
+    'Linkin Park': ('林肯公园',), 'Coldplay': ('酷玩',), 'Doja Cat': ('豆荚猫',),
+    'Miley Cyrus': ('麦莉',), 'Selena Gomez': ('傻脸娜',), 'Charlie Puth': ('断眉',),
+    'Shawn Mendes': ('萌德',), 'Camila Cabello': ('卡妹',), 'Cardi B': ('卡姐',),
+    'Megan Thee Stallion': ('马冬梅',), 'ROSÉ': ('朴彩英',), 'Jung Kook': ('田柾国',),
+    'Pharrell Williams': ('菲董',), 'Dido': ('蒂朵',), 'Sia': ('洗牙',),
+    'Charli XCX': ('洗茶',), 'Lil Wayne': ('小韦恩',), 'Kanye': ('侃爷',),
+    'SZA': ('SZA',), 'Migos': ('Migos',), 'JAY-Z': ('JAY-Z',), 'Jay-Z': ('JAY-Z',),
 }
 
 def normalize(text):

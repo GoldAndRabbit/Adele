@@ -45,7 +45,7 @@ def prepare_batch(*, batch=None, root=None, persist=True):
                                       'title_zh': '选品流单曲', 'input_kind': 'single', 'selection_only': True})
         setlist = read_json(concert.setlist, {'source': 'selection-downloads', 'items': []})
         mappings, rejected, groups = {}, [], {}
-        from workflow.get_ytb_lyrics_from_link import identify_song
+        from workflow.get_ytb_lyrics_from_link import credited_guests, identify_song
         for row in read_json(root / '_queue/queue.json', {'items': []})['items']:
             identity = row['video_id']
             if row.get('status') != 'completed' or identity in mappings:
@@ -62,10 +62,15 @@ def prepare_batch(*, batch=None, root=None, persist=True):
                     continue
                 title, artist = identify_song({'title': row['title'], 'artist': row['artist']})
                 name = 'youtube_' + identity
+                batch_tag = row.get('selection_batch') or ((row.get('finished_at') or '')[:10] or None)
                 item = {'idx': max((x['idx'] for x in setlist['items']), default=0) + 1,
                         'name': name, 'title': title, 'artist': artist, 'kind': 'song',
                         'parts': [title], 'notes': '', 'youtube_id': identity,
-                        'source_url': row['url']}
+                        'source_url': row['url'],
+                        **({'selection_batch': batch_tag} if batch_tag else {})}
+                guests = credited_guests(row['title'], artist)
+                if guests:
+                    item['reference_guests'] = guests
                 setlist['items'].append(item)
                 if persist:
                     directory = concert.make_song_dir(item)
@@ -75,6 +80,14 @@ def prepare_batch(*, batch=None, root=None, persist=True):
                 index[identity] = match
             if match['concert'] == concert.slug:
                 registered = next((item for item in setlist['items'] if item['name'] == match['name']), None)
+                guests = credited_guests(row['title'], registered['artist']) if registered else []
+                if guests and registered.get('reference_guests') != guests:
+                    registered['reference_guests'] = guests   # 只补字段；已取的歌词不会因此重取
+                    if persist:
+                        directory = concert.song_dir(registered)
+                        song_info = read_json(directory / 'song.json', {})
+                        song_info['reference_guests'] = guests
+                        write_json(directory / 'song.json', song_info)
                 if registered and (registered['title'] == row['artist'] + '[公式]'
                                    or (registered['title'] == row['title'] and row['title'].endswith('[公式]'))):
                     title, artist = identify_song({'title': row['title'], 'artist': row['artist']})
@@ -91,6 +104,9 @@ def prepare_batch(*, batch=None, root=None, persist=True):
                 names.append(match['name'])
         if persist:
             write_json(concert.setlist, setlist)
+        if concert.slug in groups:
+            batch_by_name = {item['name']: item.get('selection_batch') or '' for item in setlist['items']}
+            groups[concert.slug].sort(key=lambda n: (0 if batch_by_name.get(n, '').startswith('新品') else 1))
         old = read_json(batch / 'queue.json', {})
         config = {**old, 'workflow': 'workflow.live',
                   'projects': [{'concert': slug, 'songs': names} for slug, names in groups.items()],

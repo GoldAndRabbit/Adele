@@ -34,7 +34,8 @@ def revise(concert, item, revision):
     (stage/'translation').mkdir(exist_ok=True)
     begin, end = [round((t-old[0])*1000) for t in new]
     offset = round(new[0]*1000)
-    cues = [(max(0,c['start']-offset-800),min(end-begin,c['end']-offset-800),c) for c in revision['cues']]
+    lead_ms = int(read_json(backup/'profile.json',{}).get('subtitle_lead_ms') if read_json(backup/'profile.json',{}).get('subtitle_lead_ms') is not None else 200)
+    cues = [(max(0,c['start']-offset-lead_ms),min(end-begin,c['end']-offset-lead_ms),c) for c in revision['cues']]
     cues = [(a,b,c) for a,b,c in cues if b>a]
     def keep(a,b):
         return all(min(b,y)-max(a,x) < 0.5*(b-a) for x,y,_ in cues)

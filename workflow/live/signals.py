@@ -24,17 +24,17 @@ ASR_FORMAT = "vad"         # asr_words.json 的切段方式；旧缓存（30 s �
 
 
 def worker_hosts():
-    """本机 + delivery_defaults.json 里的副机（连不上就只用本机）。"""
+    """本机 + delivery_defaults.json 启用且可达的副机（未启用或连不上就只用本机）。"""
+    from workflow.delivery_config import default_remote, remote_reachable
     hosts = ["local"]
     worker = read_json(ROOT / "delivery_defaults.json", {}).get("worker") or {}
-    if worker.get("remote"):
+    remote = default_remote(worker)
+    if remote:
         key = Path(worker.get("key") or "~/.ssh/adele_render_worker").expanduser()
-        ok = subprocess.run(["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                             worker["remote"], "true"], capture_output=True).returncode == 0
-        if ok:
-            hosts.append((worker["remote"], key))
+        if remote_reachable(remote, key=key, timeout=5):
+            hosts.append((remote, key))
         else:
-            print(f"⚠ 副机 {worker['remote']} 连不上，只用本机分离")
+            print(f"⚠ 副机 {remote} 连不上，只用本机分离")
     return hosts
 
 

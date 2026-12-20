@@ -95,6 +95,17 @@
 
 用户要求因字幕修改重出已有成片时，在同一 `delivery` 命令加 `--force`。它跳过调度层的“文件存在即复用”，进入正式制作器核对完整输入指纹；字幕等输入变化才重编码，相同指纹仍复用，重启接续不重复编码。新成片安装成功前旧成片继续保留，完成后经 `delivery_bundle.write_bundle` 同步投稿路径，不自动替换平台视频。
 
+### 字幕修订后重出已发布成品并在原稿替换
+
+识别或对齐规则修订后，已发布的歌按下面固定顺序更新。每一步都可单独重跑；任何一步失败都停在原地，已有成品、回执和线上稿件保持原样。
+
+1. **重跑单首字幕**：`.venv/bin/python -m workflow.song.run song <场次> <歌曲目录>`。识别走 `reports/asr31_cache.json` 缓存，不重新人声分离，只重做对齐、校准和翻译。先把 `subs/` 和缓存复制到该曲 `reports/before-<原因>-<时间>/`；场次 `workflow/speech-review-plan.json` 里有该曲已复核讲话时，随后运行 `revise-speech <slug>`。人工定稿不覆盖。
+2. **人工看预览**：审核页刷新即可。以 `subs/lyrics_poetic.ass` 的新旧差异为准，未确认的不进入下一步。
+3. **重出 4K**：`.venv/bin/python -m workflow.live run <场次> --from delivery --to delivery --confirmed --songs <序号,...> --force [--wait-for-dispatch]`。只出 B站单渠道，字幕输入变化才重编码；旧成片在新成片安装前保留。本机内置盘需保留 12 GiB 以上加输出空间（`render_space.RESERVE`），不足时本机任务立即失败，副机不受影响，重跑即可。
+4. **绑定替换目标**：`.venv/bin/python -m post_bili.replace_targets posts/<批次名> <场次>/<歌曲目录> ...`。只写计划：逐首绑定原 BV、aid 和旧回执，旧回执备份在 `receipt-backup/`，成品尚未重出时记下当前 `products.json` 作为「等它变化」的基线。不访问 B站。
+5. **在原稿替换视频**：`.venv/bin/python -m post_bili.replace_video posts/<批次名>/targets.json --submit --watch`。必须有用户的明确授权。每首的编辑写入都经 `post_bili.upload.paced`，和投稿、改标题、换封面共用同一节奏（间隔 8–10 分钟，每第 6 次再多 5 分钟），遇 412／429 停下冷却；已提交的编辑只回读，不重发。
+6. **核对**：`status.json` 全部 `verified` 后，线上标题、简介、封面、标签、合集归属保持原样，只有视频 CID 变化；合集用 `post_bili.finalize_collection` 重新核对。
+
 默认只出 B站 4K60，使用苹果流式路径：解码／插帧后的帧直接进入字幕水印合成与 HEVC 编码，不落地帧图片或 60fps 中间视频。原生 60fps 跳过插帧。明确需要双渠道时使用 `--platforms bilibili douyin`，才进入共享母版策略。编码预设唯一位于 `workflow/encoding.py`。
 
 横版画面铺满 3840×2054，下方只留 106px 磨砂条放中文一行；英文是画面最后一行，中文紧贴其下。原片自带黑边（如 2:1 的 1920×960 宽银幕）时，交付入口在本机测出真实画面区域写入 `policy.json` 的 `picture_box`，副机只读该记录；画面按填满裁切，宽银幕裁左右而不缩小，水印坐标随之换算，磨砂条取自真实画面底边。`picture_box` 参与输入摘要，改动后不会复用旧成品。成品验收 `media.check_no_letterbox` 在多个时间点抽样顶部与字幕条上方，每个点都是纯黑即判失败，不交付。预览中文条高度与成品一致（1920×53）。
@@ -155,19 +166,27 @@
 
 输入适配器 `selection_subtitles` 读取外盘选品下载队列的已完成快照，只登记有真实原片和下载校验时长的视频。按 `youtube_identity.singles_index` 的YouTube ID关联工作流单曲；已有单曲继续使用原目录、人工边界和定稿，不能按同名歌曲认领。不同ID保留为不同版本，重复ID只派工一次。新单曲登记在 `selection_singles`，标记 `selection_only`，不冒认成已加入完整工作流的单曲，也不在工作流侧边栏混入缺投稿资料的条目；运行仍使用唯一 `live.pipeline → runtime.HostPool`，双Mac各一首。
 
-取词错误保留具体服务原因。自最近一次成功任务起，三个不同曲目取词失败时，调度器自动写入 `PAUSED`，停止新派工、当前歌曲收尾；同一首重试不重复计数。排查服务和备用源、验证通过后才用 `--resume` 恢复，不能让公共取词故障消耗整批队列。
+取词错误保留具体服务原因。自最近一次成功任务起，三个不同曲目因备用歌词服务请求异常取词失败时，调度器自动写入 `PAUSED`，停止新派工、当前歌曲收尾。同一首重试不重复计数。歌名或歌手未匹配时记录到单曲并继续派工。公共服务恢复后用 `--resume` 续跑，副机下线时加 `--local`。
 
 选品下载队列也识别其 `_queue/PAUSED` 标记，可用同一 `workflow.live pause <队列目录>` 发出暂停。当前文件下载和校验完成后停止，不继续领取下一个；启动时保留人工暂停，只有下载器明确传入 `--resume` 才清除。字幕批次与下载队列的暂停标记分别保留。
 
 副机字幕环境一次安装 `requirements-subtitles.txt`，逐曲执行前检查所需模块和配置，缺依赖不先浪费一轮人声分离。仅字幕供应商所需配置通过加密SSH标准输入进入单曲进程内存，不进入命令行、日志或远端配置文件。普通横屏字幕预览不依赖封面或投稿片头文案，竖屏排版在实际请求时校验其标题署名。
 
+分离人声的各遍识别全无有效词时，精校从原片混合音轨再识别两遍。识别结果仍按现有对齐和复核流程处理。没有可显示字幕行时保留诊断并报出具体原因；只有现场讲话且歌词 SRT 为空时可以继续翻译讲话。
+
 仅执行 `subtitles → preview`：缺参考歌词时走正式获取与本地歌词库，随后执行现有分离、ASR对齐和翻译；既有精校字幕直接复用，不重做人工定稿。该模式跳过投稿文案和封面，不出4K成品、不上传。副机结果回传后清理本次内置临时目录，保留安装的模型和环境。某首失败写入标准任务日志，继续下一首。
 
 已选定制作封面和投稿信息的选品单曲可以用声明式批次运行 `workflow.live run --batch <目录> --from subtitles --to covers`。封面和投稿标题按该视频的歌手及演出信息生成，素材库中的“选品流单曲”只是目录名。
 
-取词统一由 `live.lyrics.fetch_part` 执行：优先复用已有 Genius 或 LRCLIB 缓存，再尝试 Genius；访问异常或无法确认版本时切换到 LRCLIB 的正式公开API。Genius 网络异常会共享退避10分钟，避免两台任务重复请求已经不可用的服务。LRCLIB 请求在主机串行且间隔至少500ms，沿用请求重试对429/503和 Retry-After 的处理。只接受歌手、歌名和明确客串艺人一致、非纯伴奏且有实际歌词的记录；演出后缀仅在原名匹配失败后尝试基础歌名。用户明确指定的 Genius 链接不自动替换为另一来源。
+封面初筛最多保留六帧，先复核前三帧。如三帧都不合适，复核其余入围帧。已确认位置固定的原片台标可逐曲登记在 `song.json.cover_logo_boxes`，坐标为原片宽高归一化后的 `[左, 上, 右, 下]`。换帧继续沿用同一范围，出图仍须经过两种封面的视觉复核。
+
+取词统一由 `live.lyrics.fetch_part` 执行：优先复用已有 Genius 或 LRCLIB 缓存，再尝试 Genius；访问异常或无法确认版本时切换到 LRCLIB 的正式公开API。Genius 网络异常会共享退避10分钟，避免两台任务重复请求已经不可用的服务。LRCLIB 请求在主机串行且间隔至少500ms，沿用请求重试对429/503和 Retry-After 的处理。只接受歌手、歌名和明确客串艺人一致、非纯伴奏且有实际歌词的记录。M/V、舞蹈练习视频和表演视频等明确的上传格式先从查询名去掉，韩英双语歌名允许查询英文别名。其他演出后缀在原名匹配失败后再尝试基础歌名。用户明确指定的 Genius 链接不自动替换为另一来源。
 
 备用源文本仅作参考，不采用其时间轴；实际字幕仍经本视频人声分离、ASR、校准和翻译。来源写入 `song.json` 的 `lyrics_urls`、`reference_sources` 并存入共享歌词库；LRCLIB 来源不冒充 `genius_urls` 或 Genius 歌曲资料。选品批次每次从唯一入口接续时优先派发先前失败歌曲，其余保留原队列顺序，完成项跳过；运行中仍沿用单次队尾补跑。
+
+核实原唱的翻唱曲目可在歌单逐曲设置 `reference_artist`，用于在 Genius 与 LRCLIB 查找原版歌词。视频演唱者继续取该曲目的 `artist`，并在投稿资料中分别标注本视频演唱者和原唱。
+
+日语单曲可登记已核实的 `utaten_url`，串烧可在 `part_references` 按曲名分别登记 `artist` 和 `utaten_url`。取词阶段核对网页的歌手与曲名，保留正文并去掉注音，来源按 `utaten` 记录。日语、韩语和中文的参考歌词可按字检查文本长度。经人工核实的其他来源可以按原唱、歌名及来源链接登记到共享歌词库的 `verified` 类别，作为缓存参考。
 
 选品页“精校字幕”只有“已完成 / 未开始”，以正式诗意版或直译版ASS与实际工作流预览文件共同判定，不能拿下载完成或初译版充数。播放自动优先使用对应工作流预览，通过审核页同一ASS渲染器叠加字幕；已有已下载原片仍可在尚未生成字幕时播放。列表读取不会触发ASR或转码，状态更新不会打断正在播放的视频。`selection.json` 保留ID映射及未纳入原因，重新运行命令会接入当时新增的已下载歌曲。
 
@@ -201,6 +220,18 @@ ADELE_MEDIA_SMOKE=1 ADELE_REMOTE_SMOKE=user@second-mac .venv/bin/python -m unitt
 重构前源码保存在 `main` 的 `5c380b3`。旧批次脚本删除清单及摘要见 `docs/design/removed_legacy_scripts.json`，可用 `git show 5c380b3:legacy_batch_sources/<原路径>` 查阅。素材、人工定稿和历史回执不在删除范围。
 
 独立演唱会按顺序启动时，后场使用 `run <slug> --wait-for-dispatch`。它等待前场释放调度锁，即使个别歌曲待复核也能接续。确需前一批全部通过时才用 `--after-batch`。启用自动复核的封面对选帧或闭眼错误会重选，对视觉退回会再试，仍有缺陷则保留失败记录。
+
+### 完整全篇演唱会预览版
+
+在拆分单曲流程之外，可为整场演唱会生成与单曲共享离线字幕锚点的完整全篇预览版（设计见 [完整全篇演唱会方案](design/full_concert_edition.md)）：
+
+```bash
+.venv/bin/python -m workflow.live full-concert <slug> --preview       # 曲外讲话全量识别翻译 + 全场合轨 ASS + 外盘 1080p 浏览器预览代理
+.venv/bin/python -m workflow.live full-concert <slug> --rebuild-subs  # 单曲或讲话修改后秒级重拼全场字幕与章节
+.venv/bin/python -m workflow.live full-concert <slug> --gap-speech [--gaps 0,4 --force]
+```
+
+每首单曲在 `subs/timeline_anchor.json` 沉淀双坐标系（单曲相对时间 + 整场绝对时间）与指纹；歌曲之外的开场白、曲间 MC、ACT 过场独白与谢幕讲话由 `workflow/full_concert.py` 经双轨（`vocals.wav` + `audio.flac`）AudioSet 门控、上下文 ASR 与批翻译后存入 `concerts/<slug>/gap_speech.json`。全场预览条目 `00_full_concert` 独立标记 `kind="full_concert"`，不混入 `Concert.song_items()`，但在审稿服务 `:8160` 中自动置顶排在该场次第 1 位，支持按「全部章节 / 仅看曲外讲话」快速跳转与双向编辑回写。
 
 ### 演唱会切分与原稿替换
 

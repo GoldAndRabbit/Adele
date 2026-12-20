@@ -36,8 +36,16 @@ class RegisteredArtistTest(unittest.TestCase):
 
     def test_guest_and_unregistered_names_do_not_inherit(self):
         self.assertIsNone(PS.registered_artist_zh(INFO, {"name": "a"}, {"artist": "Some Guest"}))
-        self.assertIsNone(PS.registered_artist_zh({"artist": "OneRepublic"}, {"name": "a"}, {"artist": "OneRepublic"}))
+        self.assertIsNone(PS.registered_artist_zh({"artist": "Unknown Band"}, {"name": "a"}, {"artist": "Unknown Band"}))
         self.assertIsNone(PS.registered_artist_zh({"artist": "X", "artist_zh": "Latin"}, {"name": "a"}, {"artist": "X"}))
+
+    def test_canonical_artist_zh_applies_in_mixed_artist_singles(self):
+        from workflow.artist_credit import resolved_chinese_artist
+        self.assertEqual(
+            PS.registered_artist_zh({"selection_only": True}, {"name": "a", "artist": "OneRepublic"}, {}),
+            "共和时代",
+        )
+        self.assertEqual(resolved_chinese_artist(Path("."), "OneRepublic", "OneRepublic", "一体共和"), "共和时代")
 
     def test_manual_credit_wins(self):
         self.assertEqual(PS.registered_artist_zh(INFO, {"name": "a"}, {"artist": "OneRepublic"}, manual="人工署名"), "人工署名")

@@ -18,6 +18,8 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 from workflow.selection_library import exclusion_reason
 from workflow.youtube_download import cli_args
@@ -25,6 +27,8 @@ from workflow.youtube_download import cli_args
 ROOT = Path(__file__).resolve().parents[1]
 MIN_DURATION = 120
 VERIFICATION_COOLDOWN = 5 * 60
+DISCOVERY_PRIORITY_MIN_DATE = '2026-12-16'
+DISCOVERY_SKIPPED_IDS = {'JlzY6KjIV34'}
 
 
 def now():
@@ -41,12 +45,152 @@ def folder_name(value):
     return re.sub(r'[/\\\x00-\x1f:]', '_', value).strip('. ') or 'Unknown'
 
 
+def extract_youtube_id(url):
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower()
+    video_id = None
+    if host in ('youtu.be', 'www.youtu.be'):
+        video_id = parsed.path.strip('/').split('/')[0]
+    elif host in ('youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'):
+        parts = [part for part in parsed.path.split('/') if part]
+        if parts[:1] == ['watch']:
+            video_id = (parse_qs(parsed.query).get('v') or [None])[0]
+        elif len(parts) >= 2 and parts[0] in ('shorts', 'live', 'embed', 'v'):
+            video_id = parts[1]
+    if not video_id or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+        raise ValueError(f'Invalid YouTube video URL: {url}')
+    return video_id
+
+
+def extract_source_url(url):
+    """Return `(video_id, canonical_url)` for supported YouTube or Bilibili video URLs."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower()
+    if host in ('bilibili.com', 'www.bilibili.com', 'm.bilibili.com'):
+        m = re.search(r'\b(BV[0-9A-Za-z]{10})\b', parsed.path)
+        if m:
+            bvid = m.group(1)
+            return bvid, f'https://www.bilibili.com/video/{bvid}'
+        raise ValueError(f'Invalid Bilibili video URL: {url}')
+    vid = extract_youtube_id(url)
+    return vid, 'https://www.youtube.com/watch?v=' + vid
+
+
+def fetch_video_metadata(url, session):
+    result = subprocess.run(
+        [sys.executable, '-m', 'yt_dlp', *session, '--no-playlist', '--skip-download', '-J', url],
+        capture_output=True, text=True, check=True, cwd=ROOT,
+    )
+    info = json.loads(result.stdout)
+    return dict(
+        title=info.get('title') or info.get('id'),
+        artist=info.get('channel') or info.get('uploader') or 'Unknown',
+        duration_seconds=info.get('duration'),
+    )
+
+
 def build_queue(library):
     return [dict(artist=artist['name'], artist_id=artist['id'],
                  video_id=video['video_id'], title=video['title'], url=video['url'],
                  duration_seconds=video['duration_seconds'], status='pending', attempts=0)
             for artist in library['artists'] for video in artist['videos']
             if video.get('is_song') and not exclusion_reason(video)]
+
+
+def sync_queue(state, library, destination=None, batch_id=None):
+    """Append newly added library songs to an existing queue while preserving prior entries."""
+    items = state.setdefault('items', [])
+    seen = {item['video_id'] for item in items if item.get('video_id')}
+    batch_tag = batch_id or datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    added = 0
+    for entry in build_queue(library):
+        vid = entry['video_id']
+        if vid in seen:
+            continue
+        seen.add(vid)
+        entry['selection_batch'] = batch_tag
+        if destination is not None:
+            artist_dir = destination / folder_name(entry['artist'])
+            existing = next(
+                (f for f in artist_dir.glob('*.mkv') if f.stem.endswith(f'[{vid}]')),
+                None,
+            ) if artist_dir.exists() else None
+            if existing:
+                try:
+                    entry.update(status='completed', path=str(existing), media=probe(existing))
+                except (ValueError, OSError, subprocess.CalledProcessError):
+                    pass
+        items.append(entry)
+        added += 1
+    return added
+
+
+def sync_discovery_priority(
+    state,
+    discovery,
+    *,
+    destination=None,
+    min_batch_date=DISCOVERY_PRIORITY_MIN_DATE,
+    min_popularity=3,
+):
+    """Preempt the selection download queue with fresh high-priority discovery 3-star items."""
+    items = state.setdefault('items', [])
+    seen = {item['video_id'] for item in items if item.get('video_id')}
+    added = 0
+    for day in discovery.get('days', []):
+        batch_date = str(day.get('date') or '')[:10]
+        if min_batch_date and batch_date and batch_date < min_batch_date:
+            continue
+        batch_tag = f'新品 {batch_date}' if batch_date else '新品发现'
+        for row in day.get('items', []):
+            vid = row.get('video_id')
+            if not vid or vid in seen or vid in DISCOVERY_SKIPPED_IDS:
+                continue
+            if int(row.get('popularity') or 1) < min_popularity:
+                continue
+            duration = int(row.get('duration_seconds') or 0)
+            if duration and duration < MIN_DURATION:
+                continue
+            seen.add(vid)
+            entry = dict(
+                artist=row.get('artist') or 'Unknown',
+                artist_id=row.get('artist_id') or folder_name(row.get('artist') or 'Unknown'),
+                video_id=vid,
+                title=row.get('title') or vid,
+                url=row.get('url') or f'https://www.youtube.com/watch?v={vid}',
+                duration_seconds=duration or MIN_DURATION,
+                status='pending',
+                attempts=0,
+                priority=1,
+                source='discovery',
+                selection_batch=batch_tag,
+            )
+            if destination is not None:
+                artist_dir = destination / folder_name(entry['artist'])
+                existing = next(
+                    (f for f in artist_dir.glob('*.mkv') if f.stem.endswith(f'[{vid}]')),
+                    None,
+                ) if artist_dir.exists() else None
+                if existing:
+                    try:
+                        entry.update(status='completed', path=str(existing), media=probe(existing))
+                    except (ValueError, OSError, subprocess.CalledProcessError):
+                        pass
+            items.append(entry)
+            added += 1
+    return added
+
+
+def register_completed_downloads(destination):
+    """Register newly downloaded selection songs into concerts/selection_singles."""
+    if not (ROOT / 'concerts').is_dir():
+        return
+    try:
+        from workflow.selection_subtitles import prepare_batch
+
+        prepare_batch(batch=ROOT / 'posts/selection_subtitles', root=destination)
+    except Exception as exc:
+        print(f'{now()} Warning: failed to register completed downloads into workflow: {exc}', flush=True)
 
 
 def probe(path, minimum=MIN_DURATION):
@@ -87,14 +231,23 @@ def run(args):
     if not volume.is_mount():
         raise RuntimeError(f'External volume is not mounted: {volume}')
     playlist = getattr(args, 'playlist_manifest', None)
+    single_url = getattr(args, 'url', None)
+    if playlist and single_url:
+        raise ValueError('Provide either --playlist-manifest or --url, not both')
+    concert_mode = bool(playlist or single_url)
     destination = storage / 'selection-downloads'
-    if playlist:
+    single_video_id = None
+    single_canonical_url = None
+    if concert_mode:
         if not args.concert_folder or folder_name(args.concert_folder) != args.concert_folder:
             raise ValueError('Provide a single external concert folder name')
         destination = storage / 'concert-downloads' / args.concert_folder
+    if playlist:
         manifest = json.loads(Path(playlist).read_text())
         if not manifest.get('entries') or not manifest.get('id'):
             raise ValueError('Empty playlist manifest')
+    elif single_url:
+        single_video_id, single_canonical_url = extract_source_url(single_url)
     job = destination / '_queue'
     job.mkdir(parents=True, exist_ok=True)
     paused = job / 'PAUSED'
@@ -106,10 +259,18 @@ def run(args):
         except BlockingIOError:
             raise RuntimeError('A selection download worker is already running')
         queue_path = job / 'queue.json'
+        session = None
         if queue_path.exists():
             state = json.loads(queue_path.read_text())
             if playlist and state.get('playlist_id') != manifest['id']:
                 raise ValueError('Playlist does not match the existing queue')
+            if single_url and state.get('source_video_id') != single_video_id:
+                raise ValueError('Video does not match the existing queue')
+            library_path = ROOT / 'web/selection-library.json'
+            if not concert_mode and not retry_id and library_path.exists():
+                added = sync_queue(state, json.loads(library_path.read_text()), destination=destination)
+                if added:
+                    print(f'{now()} Synced {added} new songs into selection queue', flush=True)
         elif retry_id:
             raise RuntimeError('No selection download queue to retry')
         elif playlist:
@@ -128,6 +289,24 @@ def run(args):
                     item.update(status='completed', path=str(existing), media=probe(existing, 0))
                 items.append(item)
             state = dict(created_at=now(), playlist_id=manifest['id'], items=items)
+        elif single_url:
+            canonical_url = single_canonical_url
+            title = getattr(args, 'title', None)
+            artist = getattr(args, 'artist', None)
+            duration_seconds = None
+            if not title or not artist:
+                session = cli_args(canonical_url, browser=args.browser)
+                meta = fetch_video_metadata(canonical_url, session)
+                title = title or meta['title']
+                artist = artist or meta['artist']
+                duration_seconds = meta.get('duration_seconds')
+            item = dict(video_id=single_video_id, title=title, artist=artist,
+                        url=canonical_url, duration_seconds=duration_seconds, status='pending', attempts=0)
+            existing = next((f for f in destination.glob('*.mkv')
+                             if f.stem.endswith(f'[{single_video_id}]')), None)
+            if existing:
+                item.update(status='completed', path=str(existing), media=probe(existing, 0))
+            state = dict(created_at=now(), source_video_id=single_video_id, items=[item])
         else:
             library = json.loads((ROOT / 'web/selection-library.json').read_text())
             state = dict(created_at=now(), items=build_queue(library))
@@ -150,8 +329,8 @@ def run(args):
                      settings=dict(browser=args.browser, batch_size=args.batch_size,
                                    gap_seconds=[args.gap_min, args.gap_max],
                                    batch_pause_seconds=args.batch_pause,
-                                   format='bestvideo+bestaudio/best', container='mkv',
-                                   min_duration_seconds=0 if playlist else MIN_DURATION,
+                                   format='bestvideo+bestaudio/best', format_sort='res,fps,vbr,abr', container='mkv',
+                                   min_duration_seconds=0 if concert_mode else MIN_DURATION,
                                    verification_cooldown_seconds=VERIFICATION_COOLDOWN,
                                    verification_retry_limit=1), destination=str(destination))
         for item in state['items']:
@@ -180,13 +359,38 @@ def run(args):
             if resume_wait:
                 pause(resume_wait, resume_reason)
             # Cookie/format preflight is performed before starting this worker.
-            session = cli_args(state['items'][0]['url'], browser=args.browser)
+            if session is None:
+                session = cli_args(state['items'][0]['url'], browser=args.browser)
             batch_count = 0
-            for item in state['items']:
+            while True:
                 if stop_requested():
                     return
-                if item['status'] in ('completed', 'failed', 'skipped'):
-                    continue
+                if not concert_mode and not retry_id:
+                    library_path = ROOT / 'web/selection-library.json'
+                    if library_path.exists():
+                        l_added = sync_queue(
+                            state,
+                            json.loads(library_path.read_text()),
+                            destination=destination,
+                        )
+                        if l_added:
+                            checkpoint()
+                            print(f'{now()} Synced {l_added} new songs into selection queue', flush=True)
+                    discovery_path = ROOT / 'web/selection-discovery.json'
+                    if discovery_path.exists():
+                        p_added = sync_discovery_priority(
+                            state,
+                            json.loads(discovery_path.read_text()),
+                            destination=destination,
+                        )
+                        if p_added:
+                            checkpoint()
+                            print(f'{now()} Prioritized {p_added} new discovery item(s) at front of queue', flush=True)
+                pending_items = [row for row in state['items'] if row['status'] not in ('completed', 'failed', 'skipped')]
+                if not pending_items:
+                    break
+                pending_items.sort(key=lambda row: (0 if row.get('priority') else 1))
+                item = pending_items[0]
                 if not volume.is_mount():
                     raise RuntimeError('External volume disconnected')
                 if shutil.disk_usage(destination).free < 20 * 1024**3:
@@ -197,19 +401,22 @@ def run(args):
                           'batch rest' if batch_count % args.batch_size == 0 else 'between videos')
                 if stop_requested():
                     return
-                artist_dir = destination if playlist else destination / folder_name(item['artist'])
+                artist_dir = destination if concert_mode else destination / folder_name(item['artist'])
                 artist_dir.mkdir(exist_ok=True)
                 log_path = job / (item['video_id'] + '.log')
                 receipt = job / (item['video_id'] + '.path')
+                max_h = getattr(args, 'max_height', None)
+                fmt_spec = (f'bestvideo[height<={int(max_h)}]+bestaudio/best[height<={int(max_h)}]/best'
+                            if max_h else 'bestvideo+bestaudio/best')
                 command = [sys.executable, '-m', 'yt_dlp', *session,
                            '--no-playlist', '--continue', '--no-overwrites', '--no-progress',
                            '--concurrent-fragments', '1', '--sleep-requests', '2',
                            '--retries', '3', '--fragment-retries', '3',
                            '--retry-sleep', 'http:exp=5:60', '--retry-sleep', 'fragment:exp=5:60',
                            '--socket-timeout', '30', '--abort-on-unavailable-fragments',
-                           *([] if playlist else ['--match-filters', 'duration >= 120']),
+                           *([] if concert_mode else ['--match-filters', 'duration >= 120']),
                            '--download-archive', str(job / 'download-archive.txt'),
-                           '-f', 'bestvideo+bestaudio/best', '--merge-output-format', 'mkv',
+                           '-f', fmt_spec, '-S', 'res,fps,vbr,abr', '--merge-output-format', 'mkv',
                            '-P', str(artist_dir), '-P', f'temp:{artist_dir}',
                            '-o', (f"{item['playlist_index']:02d} - " if playlist else '') + '%(title).160B [%(id)s].%(ext)s',
                            '--print-to-file', 'after_move:%(filepath)s', str(receipt),
@@ -227,9 +434,11 @@ def run(args):
                     if code == 0 and receipt.exists():
                         path = Path(receipt.read_text().splitlines()[-1])
                         try:
-                            media = probe(path, 0) if playlist else probe(path)
+                            media = probe(path, 0) if concert_mode else probe(path)
                             item.update(status='completed', finished_at=now(), path=str(path), media=media)
                             checkpoint()
+                            if not concert_mode:
+                                register_completed_downloads(destination)
                             print(f"{now()} Completed {item['video_id']}", flush=True)
                             break
                         except (ValueError, OSError, subprocess.CalledProcessError) as error:
@@ -275,8 +484,13 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--playlist-manifest', type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--playlist-manifest', type=Path)
+    source.add_argument('--url', help='单个 YouTube 或 Bilibili 视频链接，配合 --concert-folder 走同一可断点续传队列')
     parser.add_argument('--concert-folder')
+    parser.add_argument('--max-height', type=int, default=None, help='可选，限制最大下载分辨率（如 OCR 参考视频传 1080/720）')
+    parser.add_argument('--title', help='可选，覆盖单视频队列标题')
+    parser.add_argument('--artist', help='可选，覆盖单视频队列歌手或频道名')
     parser.add_argument('--browser', default='chrome:Default', help='选品下载使用的 Chrome 配置，可覆盖默认会话')
     parser.add_argument('--batch-size', type=int, default=5)
     parser.add_argument('--gap-min', type=int, default=60)

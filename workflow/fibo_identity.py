@@ -29,6 +29,11 @@ def add_identity_detail(concert,item,spec):
     x=spec.get('review_framing',{}).get('focus',[.5,.34])[0]
     faces=[f for f in faces if f['width']>=.035]
     if not faces:return spec
+    # 组合多人同框封面不附加单人特写参考图，避免模型偏向单人并弱化其余成员
+    if spec.get('group_selection') and len(faces) >= 2:
+        spec.update(reference=str(native.relative_to(directory)),original_reference=str(native.relative_to(directory)))
+        spec.pop('face_reference', None)
+        return spec
     face=min(faces,key=lambda f:abs(f['x']+f['width']/2-x))
     with Image.open(native) as image:
         w,h=image.size;cx=face['x']+face['width']/2;cy=face['y']+face['height']/2

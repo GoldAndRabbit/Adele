@@ -45,7 +45,10 @@ def repair_layout_stage(base, slug, name, interval=None):
     """
     from workflow.cover_visual_review import CHECKS
     from workflow.reviewed_cover import stage
-    candidates = sorted((base/slug/name).glob('*/attempt-*/cover-review/stage.json'),
+    from workflow.templates import COVER_CREDIT_LAYOUT_VERSION
+    root = base/slug/name
+    candidates = sorted([*root.glob('*/attempt-*/cover-review/stage.json'),
+                         *root.glob('*/attempt-*/cover-layout-*/stage.json')],
                         key=lambda p:p.stat().st_mtime, reverse=True)
     for manifest in candidates:
         if not matches_interval(manifest, interval):
@@ -57,19 +60,22 @@ def repair_layout_stage(base, slug, name, interval=None):
                 or not all(checks.get(k) is True for k in CHECKS if k!='titles_and_brand_clear')):
             continue
         original=read_json(manifest)
-        if original.get('framing',{}).get('single_line_title'):
+        if original.get('framing',{}).get('repair_credit_layout') and any(
+                v.get('credit_layout') == COVER_CREDIT_LAYOUT_VERSION
+                and v.get('credit_position',{}).get('ink_rects') for v in original.get('variants',[])):
             continue
         if not original.get('files') or any(not Path(p).is_file() or digest(Path(p))!=sha
                 for p,sha in original['files'].items()):
             continue
-        repaired=directory.parent/('cover-layout-'+digest(manifest)[:12])
+        repaired=directory.parent/f'cover-layout-brand-clear-{digest(manifest)[:12]}-{COVER_CREDIT_LAYOUT_VERSION}'
         if (repaired/'visual-review.json').exists() and read_json(repaired/'visual-review.json',{}).get('status')=='rejected':
             continue
         if not (repaired/'stage.json').exists():
             repaired.mkdir(parents=True,exist_ok=True)
-            request=dict(slug=slug,name=name,mode='oil',raw=original['raw'],input=original['input'],
+            mode = 'relayout' if original['master'].get('artwork_method') in {'source_with_ai','source_only'} else 'oil'
+            request=dict(slug=slug,name=name,mode=mode,raw=original['raw'],input=original['input'],
                 art=str(directory/'art.png'),source_time=original['source_time'],metadata=original['master'],
-                framing={**original['framing'],'single_line_title':True},reuse_master_bytes=True,
+                framing={**original['framing'],'single_line_title':True,'repair_credit_layout':True},reuse_master_bytes=True,
                 **({k: original[k] for k in ('expected_active_review_hash',) if k in original}))
             if original['master'].get('cover_copy') is not None:
                 request['copy']=original['master']['cover_copy']
@@ -159,10 +165,14 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                 reviews = read_json(directory/'visual-review.json', {})
                 from workflow.reviewed_cover import cover_source_policy
                 interval = cover_source_policy(c, item)['slice']
+                spec = read_json(c.dir/'fibo-cover-plan.json', {}).get(item['name'], {})
+                pinned_source = spec.get('source_cover_kind') in {'artwork', 'mv_scene'}
                 previous_stage = reviews.get(key, {}).get('stage')
                 if previous_stage and not matches_interval(Path(previous_stage)/'stage.json', interval):
                     reviews.pop(key)
-                if replace_existing:
+                if pinned_source:
+                    staged = None
+                elif replace_existing:
                     # Resume this request's staged revision only. Historical
                     # approved art must not satisfy a request to reselect.
                     record = reviews.get(key, {})
@@ -176,7 +186,7 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                 # reviewed source geometry and the painting's palette, then request
                 # a fresh review of both final crops before publishing anything.
                 record = reviews.get(key, {})
-                if not staged and auto_review and record.get('status') == 'rejected' and record.get('stage'):
+                if not staged and auto_review and not pinned_source and record.get('status') == 'rejected' and record.get('stage'):
                     previous = Path(record['stage'])
                     manifest = read_json(previous/'stage.json', {})
                     checks = record.get('result', {}).get('checks', {})
@@ -185,15 +195,15 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                             and any(checks.get(k) is False for k in ('same_people_and_objects', 'natural_face_and_hands'))):
                         from workflow.reviewed_cover import stage
                         repairing_active = active and active[0].get('review_hash') == record['review_hash']
-                        repaired = previous.parent/('cover-layout-faithful-' + record['review_hash'][:12])
+                        repaired = previous.parent/('cover-layout-faithful-brand-clear-' + record['review_hash'][:12])
                         if repairing_active:
                             repaired = repaired.with_name(repaired.name + '-released')
                         repaired.mkdir(exist_ok=True)
                         request = dict(slug=c.slug, name=item['name'], raw=manifest['raw'],
-                            input=manifest['input'], palette=str(previous/'art.png'),
+                                input=manifest['input'], palette=str(previous/'art.png'),
                             metadata={'model': manifest['master'].get('model') or '原帧保真调色'},
                             source_time=manifest['source_time'], copy=expected_credit,
-                            framing={**manifest['framing'], 'single_line_title':True},
+                            framing={**manifest['framing'], 'single_line_title':True, 'repair_credit_layout':True},
                             **({k: manifest[k] for k in ('expected_active_review_hash',) if k in manifest}))
                         if repairing_active:
                             request['expected_active_review_hash'] = record['review_hash']
@@ -202,7 +212,7 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                             stage(repaired/'request.json', repaired)
                         if read_json(repaired/'visual-review.json', {}).get('status') != 'rejected':
                             staged = repaired
-                if not staged and auto_review and not replace_existing:
+                if not staged and auto_review and not replace_existing and not pinned_source:
                     staged = repair_layout_stage(ROOT/'work/fibo-batch', c.slug, item['name'], interval)
                     if staged:
                         update(key,status='repairing_layout_only',host=host,stage=str(staged))
@@ -211,7 +221,7 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                 from workflow.cover_visual_review import needs_clarification, REVIEW_POLICY
                 record = reviews.get(key, {})
                 candidate = Path(record['stage']) if record.get('stage') else None
-                if (not staged and auto_review and candidate and (candidate/'stage.json').is_file()
+                if (not staged and auto_review and not pinned_source and candidate and (candidate/'stage.json').is_file()
                         and record.get('review_hash') == digest(candidate/'stage.json')
                         and needs_clarification(record.get('result', {}))):
                     staged = candidate
@@ -267,7 +277,8 @@ def run(queue, model, remote_config=None, url='http://127.0.0.1:8160', auto_revi
                     revised = staged.parent / ('cover-layout-' + digest(staged/'stage.json')[:12] + '-bili-' + token)
                     if not (revised/'stage.json').is_file():
                         revised.mkdir(parents=True, exist_ok=True)
-                        request = dict(slug=c.slug, name=item['name'], mode='oil',
+                        mode = 'relayout' if manifest['master'].get('artwork_method') in {'source_with_ai','source_only'} else 'oil'
+                        request = dict(slug=c.slug, name=item['name'], mode=mode,
                                        raw=manifest['raw'], input=manifest['input'], art=str(staged/'art.png'),
                                        source_time=manifest['source_time'], metadata=manifest['master'],
                                        framing=manifest['framing'], reuse_master_bytes=True, copy=credit,

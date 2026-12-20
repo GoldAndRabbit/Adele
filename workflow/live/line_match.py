@@ -22,7 +22,7 @@ from . import asr_match as AM
 AGREE = 0.5
 MATCH = 70
 LEAD, HOLD, MIN_SHOW = 0.2, 0.4, 0.8
-LATIN = {"en", "es", "it", "pt", "fr"}
+LATIN = {"en", "es", "it", "pt", "fr", "la"}
 KANA = re.compile(r"[぀-ヿ]")
 HANGUL = re.compile(r"[가-힯]")
 HAN = re.compile(r"[㐀-鿿]")
@@ -33,6 +33,7 @@ STOP = {
     "it": {"il", "la", "le", "di", "che", "e", "è", "un", "una", "non", "mi", "ti", "per", "con", "si", "ma", "sono", "io", "tu", "perché", "sarà", "amo", "più"},
     "pt": {"o", "a", "os", "as", "de", "que", "e", "em", "um", "uma", "não", "me", "te", "você", "eu", "com", "para", "é", "do", "da"},
     "fr": {"le", "la", "les", "de", "que", "et", "en", "un", "une", "ne", "pas", "je", "tu", "il", "est", "pour", "avec", "moi", "toi"},
+    "la": {"et", "in", "ad", "de", "ex", "cum", "per", "est", "non", "qui", "quae", "quod", "sanguine", "sanctum", "sancto", "sancti", "deus", "dei", "vita", "nobis", "vobis", "nos", "isti", "tibi", "dium", "forsan", "forsit", "morbi", "corrupti", "benedicti", "tabi"},
 }
 AMBIG = {"yo", "a", "e", "o", "i", "me", "no", "la", "le", "de", "se", "te", "tu", "mi", "un", "en", "il", "è", "do", "ai"}
 STOP["es"] |= {"gracias", "quiero", "mucho", "muchas", "muchísimas", "hola", "bueno", "noche", "todos", "esta", "aquí"}
@@ -43,6 +44,7 @@ INTERJ = {
     "it": {"oh", "ah", "eh", "uh", "uè", "mm", "ehi", "yeah"},
     "pt": {"oh", "ah", "eh", "ai", "ui", "yeah"},
     "fr": {"oh", "ah", "eh", "hé", "ouais", "yeah"},
+    "la": {"oh", "o", "ah", "eh", "amen"},
     "ja": {"ah", "aa", "oh", "nee", "ne", "yeah", "hey", "uu", "a"},
 }
 LETTERS = [("es", r"ñ|ción$|[áíóú]|(?:ana|ena|ina|ano|ola|ado|ada)s?$"), ("pt", r"[ãõç]|ção$|nh|lh"),

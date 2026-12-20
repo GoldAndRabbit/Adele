@@ -38,6 +38,8 @@ def chat_json(system, user, temperature=0.3, label="LLM", effort=None):
         raise SystemExit(f"缺少 {key_var}（放到 {ROOT}/.env 或 export）")
     client = OpenAI(base_url=os.environ.get("OPENAI_BASE_URL", base_url), api_key=os.environ[key_var])
     model = os.environ.get("TRANSLATE_MODEL", default_model)
+    if provider == "aliyun" and model.startswith("deepseek"):
+        model = default_model
     # DeepSeek 思考模式：effort=None 关闭；low/medium/high 开启（歌词翻译默认 high，见 translate_ass.py）
     effort = effort or os.environ.get("LLM_EFFORT") or None
     extra, kw = {}, {"temperature": temperature}

@@ -42,8 +42,14 @@ from workflow.sources import original_source
 
 
 def raw_event_label(concert, item):
+    info = concert.load("info")
+    if info.get("selection_only"):
+        draft = read_json(concert.song_dir(item) / "post_draft.json", {})
+        event = (draft.get("performance") or {}).get("event") or ""
+        if re.search(r"官方\s*(?:MV|音乐(?:视频|录影带|录像带))|\bofficial\s+music\s+video\b|\bv[ií]deo\s+oficial\b", event, re.I):
+            return "MV"
+        return event if event == "MV" or re.search(r"[\u3400-\u9fff]", event) else "单曲"
     if concert.slug != "singles":
-        info = concert.load("info")
         return info.get("title_zh") or ""
     override = read_json(concert.dir / "vertical_preview.json", {}).get("event_labels", {}).get(item["name"])
     if override:
@@ -55,7 +61,6 @@ def raw_event_label(concert, item):
     if name.casefold() in {"official music video", "官方音乐录影带", "官方音乐录像带", "官方mv", "官方 MV".casefold()}:
         album = post.get("song", {}).get("album")
         if not album:
-            import re
             intro = read_json(directory / "post_draft.json", {}).get("intro", {})
             match = re.search(r"专辑[《「]([^》」]+)[》」]", str(intro.get("song", "") if isinstance(intro, dict) else intro))
             album = match[1] if match else ""

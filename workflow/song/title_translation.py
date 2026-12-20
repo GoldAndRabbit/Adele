@@ -148,7 +148,9 @@ def translate(cache, R, d=None):
     res = cached_ask(cache, "title", P_TITLE, payload, "歌名", check=lambda r: isinstance(r, dict) and str(r.get("zh", "")).strip())
     zh = str(res["zh"]).strip().strip("《》")
     new = re.sub(r"《[^》]*》", f"《{zh}》", old) if "《" in old else f"《{zh}》 {old}".strip()
-    artist = str(res.get("artist_zh") or "").strip()
+    from workflow.artist_credit import canonical_artist_zh
+    artist_en = title.split("》", 1)[1].strip() if "》" in title else ""
+    artist = canonical_artist_zh(artist_en) or str(res.get("artist_zh") or "").strip()
     if artist:
         new = f"《{zh}》 {artist}"
     R["title_zh"], R["title_why"] = new, res.get("why", "")

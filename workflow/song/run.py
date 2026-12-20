@@ -20,7 +20,7 @@ from .align import CJK, Lyrics, run_alignment, tokens
 
 ROUNDS = 3        # 锚点之间重新识别、再对齐最多几轮
 AGREE = 0.5       # 几个时间来源相差不超过这么多算一致
-LEAD, HOLD, MIN_SHOW = 0.8, 0.4, 0.8
+LEAD, HOLD, MIN_SHOW = 0.2, 0.4, 0.8
 TALK_STEADY = 0.6  # 歌词范围里的歌词外段落：音高稳定度低于这个算在说话
 TALK_STEADY_OUT = 0.8  # 歌词范围之外（开场 / 结尾）：门槛放宽
 BLOCK_GAP = 6.0   # 开头 / 结尾单独一块：和后面隔着这么久没字幕
@@ -200,6 +200,21 @@ def medley_reference_matches(heard, reference):
     return bool(a and b and fuzz.ratio(a, b) >= 86)
 
 
+def listen_performance(signal, sr, key, cache, pitch, beats, original_audio):
+    reads, candidates, cuts = L.listen(signal, sr, key, cache, pitch, beats)
+    reads = L.clean(reads)
+    vocal_words = sum(len(r) for r in reads)
+    if (vocal_words >= 80) or original_audio is None:
+        return signal, reads, candidates, cuts, "vocals"
+    print(f"分离人声识别词过少（{vocal_words} 词），尝试原片混合音轨", flush=True)
+    mix = original_audio()
+    mix_reads, mix_cands, mix_cuts = L.listen(mix, sr, key, cache, pitch, beats, n=2)
+    mix_reads = L.clean(mix_reads)
+    if sum(len(r) for r in mix_reads) > vocal_words:
+        return mix, mix_reads, mix_cands, mix_cuts, "source_mix"
+    return signal, reads, candidates, cuts, "vocals"
+
+
 def run(d, lyrics, out_dir, meta=None):
     """meta：{video, offset, title, artist}，观众合唱检测看画面、取录音室版时间轴用。"""
     meta = meta or {}
@@ -216,18 +231,19 @@ def run(d, lyrics, out_dir, meta=None):
     key = os.environ["ALIYUN_BAILIAN_API_KEY"]
     cache = d / "reports" / "asr31_cache.json"
     y, _ = librosa.load(str(d / "vocals.wav"), sr=SR, mono=True)
-    dur = len(y) / SR
+    vocal_y = y
     LM.PITCH = LM.Pitch(y, SR, d / "reports" / "pitch.npz")
     LM.STEREO = LM.Stereo(d / "vocals.wav", d / "reports" / "stereo.npz")
     beats = None
     mix = d / "audio.flac"
+    mixed_audio = None
     if mix.exists():
         bcache = d / "reports" / "beats.npy"
         if bcache.exists():
             beats = np.load(bcache)
         else:
-            ym, _ = librosa.load(str(mix), sr=SR, mono=True)
-            _, bf = librosa.beat.beat_track(y=ym, sr=SR, hop_length=512)
+            mixed_audio, _ = librosa.load(str(mix), sr=SR, mono=True)
+            _, bf = librosa.beat.beat_track(y=mixed_audio, sr=SR, hop_length=512)
             beats = librosa.frames_to_time(bf, sr=SR, hop_length=512)
             np.save(bcache, beats)
 
@@ -235,8 +251,12 @@ def run(d, lyrics, out_dir, meta=None):
     ly = Lyrics(lines)
 
     # 第 0 步：听
-    reads, cands, sets = L.listen(y, SR, key, cache, LM.PITCH, beats)
-    reads = L.drop_crammed(reads)
+    def original_audio():
+        return mixed_audio if mixed_audio is not None else librosa.load(str(mix), sr=SR, mono=True)[0]
+
+    y, reads, cands, sets, asr_source = listen_performance(
+        y, SR, key, cache, LM.PITCH, beats, original_audio if mix.is_file() else None)
+    dur = len(y) / SR
     log = {"cut_sets": [[round(b, 1) for _, b in s[:-1]] for s in sets], "rounds": []}
 
     # 第 1~3 步：对齐 → 锚点 → 锚点之间重新识别 → 再对齐
@@ -247,7 +267,7 @@ def run(d, lyrics, out_dir, meta=None):
                               "relistened": [[round(w[0]["s"], 1), round(w[-1]["e"], 1)] for w in added]})
         if not added:
             break
-        reads = L.drop_crammed(reads + added)
+        reads = L.clean(reads + added)
         cells, path, occ = run_alignment(reads, ly)
     n_reads = len(reads)
     medley = len(_rj(d / "song.json", {}).get("parts") or []) > 1 or opts.get("medley_asr_first", False)
@@ -263,6 +283,7 @@ def run(d, lyrics, out_dir, meta=None):
         if o.get("live_change") and not o["anchor"] and not lo_a <= o["s"] <= hi_a:
             o["shown"] = False
     occ = [o for o in occ if o["shown"]]
+    occ = drop_weak_intro_false_starts(occ)
     if medley:
         occ = [o for o in occ if medley_reference_matches(o["heard"], ly.lines[o["k"]])]
     # 观众合唱检测（song_crowd_workflow）
@@ -340,8 +361,16 @@ def run(d, lyrics, out_dir, meta=None):
         # 时间上一半以上和已经显示的歌词重叠：是那句歌词在另一遍识别里的变体（BZRP「Tu avión」= Perdón, ya cogí otro avión）
         over = sum(max(0.0, min(e, r["e"]) - max(s, r["s"])) for r in rows if r["kind"] == "lyric")
         dup = dup or over > 0.5 * max(0.3, e - s)
-        # 讲话：多遍都听到、音高一直在滑；歌词范围之外本来就多半是说话（背景常有音乐），门槛放宽
-        talk = not dup and bool(text) and n >= TALK_WORDS * (2 if CJK.search(text) else 1) and sup >= 0.5 and st < (TALK_STEADY if inside else TALK_STEADY_OUT)
+        # 快速说唱音高稳定度天然偏低，若文本与整首 Genius 歌词中任意一句高度相似，绝不能误判为黄色讲话（talk）
+        matches_any_lyric = len(k1) >= 6 and any(
+            fuzz.partial_ratio(k1, gk) >= 82
+            for gk in (key_of(gl) for gl in ly.lines)
+            if len(gk) >= 6
+        )
+        # 讲话：多遍都听到、音高一直在滑、且非歌词内容；歌词范围之外本来就多半是说话（背景常有音乐），门槛放宽
+        talk = (not dup and not matches_any_lyric and bool(text)
+                and n >= TALK_WORDS * (2 if CJK.search(text) else 1)
+                and sup >= 0.5 and st < (TALK_STEADY if inside else TALK_STEADY_OUT))
         # 在歌词范围里、在唱、多遍都听到、像词、不是重复：现场加的内容（GIRL LIKE ME 报国家名）
         live = not dup and not talk and inside and sup >= 0.6 and LM.word_like(text, lang)
         if medley:
@@ -541,19 +570,114 @@ def run(d, lyrics, out_dir, meta=None):
             "agree": r.get("agree", []), "style": sty[0], "steady": sty[1],
             "conf": round(o["conf"], 2) if o else None, "anchor": bool(o and o["anchor"]), "strategy": why})
     (out_dir / "lines.json").write_text(json.dumps(table, ensure_ascii=False, indent=1))
+    quality = measure_vocal_coverage(vocal_y, SR, shown)
     prof = {"main": ly.main, "langs": sorted(set(ly.langs), key=ly.langs.count, reverse=True)[:3],
             "script": "cjk" if CJK.search(" ".join(lines)) else "latin", "heard_main": ly.main, "mismatch": False,
-            "reads": n_reads, **log, "subtitle_lead_ms": round(LEAD * 1000)}
+            "reads": n_reads, **log, "asr_audio_source": asr_source, "subtitle_lead_ms": round(LEAD * 1000), **quality}
     (out_dir / "profile.json").write_text(json.dumps(prof, ensure_ascii=False, indent=1))
     for i, ws in enumerate(reads, 1):
         (out_dir / f"asr_words_{i}.json").write_text(json.dumps(ws, ensure_ascii=False, indent=0))
+    if not shown:
+        reason = "ASR未识别到有效词" if not any(reads) else "现场识别与参考歌词未形成可用的字幕行"
+        audio_label = "已听原片混合音轨" if asr_source == "source_mix" else "已听分离人声"
+        raise ValueError(f"精校字幕为空：{reason}（{audio_label}）")
+    check_subtitle_quality(lines, reads, quality, medley=medley)
     return table, prof
 
 
-def has_lyric_evidence(occurrence):
-    return occurrence["anchor"] or (
-        occurrence["coverage"] >= SHOW_MIN and occurrence["sim"] >= 0.75
+HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def measure_vocal_coverage(vocal_y, sr, shown):
+    """Compare active singing seconds in vocals.wav against shown subtitle intervals."""
+    if vocal_y is None or sr <= 0 or len(vocal_y) < sr:
+        return {"vocal_coverage": 1.0, "vocal_active_s": 0, "max_uncovered_vocal_s": 0}
+    n = len(vocal_y) // sr
+    arr = np.asarray(vocal_y[:n * sr], dtype=np.float32).reshape(n, sr)
+    rms = np.sqrt(np.mean(arr * arr, axis=1))
+    thr = max(0.02, float(np.percentile(rms, 95)) * 0.20)
+    active = np.where(rms > thr)[0]
+    if len(active) == 0:
+        return {"vocal_coverage": 1.0, "vocal_active_s": 0, "max_uncovered_vocal_s": 0}
+    spans = [(float(r.get("show_s") if r.get("show_s") is not None else r["s"]),
+              float(r.get("show_e") if r.get("show_e") is not None else r["e"])) for r in shown]
+    covered = 0
+    max_run = cur_run = 0
+    for sec in active:
+        mid = float(sec) + 0.5
+        if any(s - 1.0 <= mid <= e + 1.0 for s, e in spans):
+            covered += 1
+            cur_run = 0
+        else:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+    return {
+        "vocal_coverage": round(covered / len(active), 3),
+        "vocal_active_s": int(len(active)),
+        "max_uncovered_vocal_s": int(max_run),
+    }
+
+
+def check_subtitle_quality(lines, reads, quality, *, medley=False):
+    """Block partial-alignment dropouts and Romanized-vs-Hangul script mismatches."""
+    ref_ko = sum(len(HANGUL_RE.findall(ln)) for ln in lines)
+    max_read_ko = max(
+        (sum(1 for w in ws if HANGUL_RE.search(w.get("w", ""))) for ws in reads),
+        default=0,
     )
+    if ref_ko == 0 and max_read_ko >= 12:
+        raise ValueError("参考歌词缺少韩文原文（疑似罗马音或错页），而现场识别出大量韩文谚文，请更换韩文原文歌词后重跑")
+    active = quality.get("vocal_active_s", 0)
+    cov = quality.get("vocal_coverage", 1.0)
+    gap = quality.get("max_uncovered_vocal_s", 0)
+    if medley:
+        if active >= 45 and cov < 0.35:
+            raise ValueError(f"精校字幕覆盖率过低：串烧人声活跃 {active}s 中仅覆盖 {cov:.0%}（最长连续漏字 {gap}s），请复核对齐")
+    elif active >= 30 and (cov < 0.50 or (cov < 0.65 and gap >= 35)):
+        raise ValueError(f"精校字幕覆盖率过低：分离人声活跃 {active}s 中仅覆盖 {cov:.0%}（最长连续漏字 {gap}s），请复核歌词来源或音频分离质量")
+
+
+def has_lyric_evidence(occurrence):
+    if occurrence.get("anchor"):
+        return True
+    conf = occurrence.get("conf")
+    sup = occurrence.get("support")
+    # Single-pass ASR prompt hallucinations on instrumental / "oh-i" intros often hit
+    # coverage>=0.4 and sim=1.0 on a tiny phrase while having support<=1.0 and conf<=0.25.
+    if conf is not None and conf < 0.35:
+        return False
+    if sup is not None and sup < 1.5:
+        return False
+    return occurrence["coverage"] >= SHOW_MIN and occurrence["sim"] >= 0.75
+
+
+def drop_weak_intro_false_starts(occ):
+    """Drop weak earlier false-start lines before a strong restart anchor of opening lines (k<=3).
+
+    Fixes loop-pedal / humming intros (e.g. Ed Sheeran's 'oh-i' in Shape of You) where 1 ASR pass
+    hallucinates verse 1 early and then all 3-5 passes lock onto line 1 when real singing starts.
+    """
+    if len(occ) < 2:
+        return occ
+    cut_idx = 0
+    for i, o in enumerate(occ):
+        if i == 0:
+            continue
+        if o.get("k", 999) > 3:
+            continue
+        if not (o.get("anchor") and float(o.get("support") or 0) >= 2.0 and float(o.get("conf") or 0) >= 0.65):
+            continue
+        earlier = occ[:i]
+        # Only prune if EVERY earlier line is weak (support<2.0 or conf<0.60), within 60s,
+        # and at least one earlier line jumped backwards (k >= o["k"]) indicating a false-start restart.
+        if (
+            o["s"] - earlier[0]["s"] <= 60.0
+            and any(e.get("k", -1) >= o["k"] for e in earlier)
+            and all(float(e.get("support") or 0) < 2.0 or float(e.get("conf") or 0) < 0.60 for e in earlier)
+        ):
+            cut_idx = i
+    return occ[cut_idx:]
 
 
 def key_of(text):

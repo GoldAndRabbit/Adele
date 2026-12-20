@@ -163,3 +163,48 @@ class ReplaceVideoTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class ReplaceTargetsTests(unittest.TestCase):
+    def setUp(self):
+        from post_bili import replace_targets
+        self.rt = replace_targets
+        self.tmp = Path(tempfile.mkdtemp())
+        self.song = self.tmp / "song"
+        (self.song / "post").mkdir(parents=True)
+        (self.song / "products").mkdir()
+        self.out = self.tmp / "plan"
+        write_json(self.song / "products/products.json", {"run_id": "new"})
+
+    def receipt(self, run_id):
+        write_json(self.song / "post/publish.json",
+                   {"bvid": "BV1", "aid": 7, "video_identity": {"run_id": run_id}})
+
+    def test_pending_render_snapshots_products_and_pins_nothing(self):
+        self.receipt("new")
+        with patch.object(self.rt, "video_identity", return_value={"run_id": "new"}):
+            target = self.rt.bind(self.song, "show", "01_a", self.out)
+        self.assertNotIn("video_identity", target)
+        self.assertEqual(read_json(self.out / "show/01_a/products__products.json"), {"run_id": "new"})
+        self.assertTrue((self.out / "receipt-backup/show__01_a.publish.json").is_file())
+
+    def test_finished_render_pins_new_identity_without_waiting_snapshot(self):
+        self.receipt("old")
+        with patch.object(self.rt, "video_identity", return_value={"run_id": "new"}):
+            target = self.rt.bind(self.song, "show", "01_a", self.out)
+        self.assertEqual(target["video_identity"], {"run_id": "new"})
+        self.assertFalse((self.out / "show/01_a/products__products.json").exists())
+
+    def test_receipt_without_archive_id_is_refused(self):
+        write_json(self.song / "post/publish.json", {"bvid": "BV1"})
+        with self.assertRaises(ValueError):
+            self.rt.bind(self.song, "show", "01_a", self.out)
+
+    def test_working_folder_is_created_by_the_replacement_run(self):
+        folder = self.tmp / "work" / "show" / "01_a"
+        concert = SimpleNamespace(slug="show", song_dir=lambda item: self.song, item=lambda name: {})
+        (self.tmp / "work").mkdir()
+        write_json(self.tmp / "work/targets.json", {"targets": [{"concert": "show", "song": "01_a", "bvid": "BV1", "aid": 7}]})
+        with patch.object(rv, "Concert", return_value=concert):
+            rv.run(self.tmp / "work/targets.json")
+        self.assertTrue(folder.is_dir())

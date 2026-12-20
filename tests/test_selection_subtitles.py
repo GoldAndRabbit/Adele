@@ -9,6 +9,42 @@ from workflow.live.paths import Concert, read_json, write_json
 from workflow.youtube_identity import singles_index
 
 
+class SelectionSubtitleAudioTests(unittest.TestCase):
+    def test_empty_vocals_retry_on_the_original_mix(self):
+        from workflow.song import run
+
+        vocals, mix = object(), object()
+        original = Mock(return_value=mix)
+        heard = [[{"w": "hello", "s": 1.0, "e": 1.4}]]
+        with patch.object(run.L, 'listen', side_effect=[([[], []], [], []), (heard, [], [])]) as listen:
+            signal, reads, _, _, track = run.listen_performance(vocals, 16000, None, None, None, None, original)
+        self.assertIs(signal, mix)
+        self.assertEqual((reads, track), (heard, 'source_mix'))
+        self.assertEqual(listen.call_args.args[0], mix)
+        self.assertEqual(listen.call_args.kwargs, {'n': 2})
+
+    def test_successful_vocals_do_not_load_the_mix(self):
+        from workflow.song import run
+
+        vocals = object()
+        original = Mock()
+        heard = [[{"w": "hello", "s": 1.0, "e": 1.4}]]
+        with patch.object(run.L, 'listen', return_value=(heard, [], [])):
+            signal, reads, _, _, track = run.listen_performance(vocals, 16000, None, None, None, None, original)
+        original.assert_not_called()
+        self.assertIs(signal, vocals)
+        self.assertEqual((reads, track), (heard, 'vocals'))
+
+    def test_speech_can_be_loaded_when_the_lyrics_track_is_empty(self):
+        from workflow.song.song_translation_workflow import load_units
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / 'lyrics.srt').touch()
+            (path / 'speech.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\nHello there\n')
+            self.assertEqual([(row['orig'], row['type']) for row in load_units(path)], [('Hello there', '讲话')])
+
+
 class SelectionSubtitleTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -172,6 +208,14 @@ class SelectionSubtitleTests(unittest.TestCase):
         title = 'When We Were Young - Live at The BRIT Awards 2016'
         self.assertEqual(list(candidates(title)), [title, 'When We Were Young'])
         self.assertEqual(list(candidates('Song - Live Remix')), ['Song - Live Remix'])
+
+    def test_video_suffix_is_removed_before_querying_reference(self):
+        from workflow.live.lyrics import candidates
+        self.assertEqual(list(candidates("Kill This Love' M/V")), ["Kill This Love"])
+        self.assertEqual(list(candidates("Don't Know What To Do' DANCE PRACTICE VIDEO (MOVING VER.)")),
+                         ["Don't Know What To Do"])
+        self.assertEqual(list(candidates("‘뚜두뚜두 (DDU-DU DDU-DU)’ M/V")),
+                         ["뚜두뚜두 (DDU-DU DDU-DU)", "DDU-DU DDU-DU", "뚜두뚜두"])
 
     def test_channel_artist_can_be_an_official_duet_credit(self):
         from workflow.get_ytb_lyrics_from_link import search_song

@@ -6,9 +6,52 @@ Existing videos and posting documents are preserved when a platform is disabled.
 """
 from workflow.live.paths import ROOT, read_json
 from pathlib import Path
+import subprocess
 
 CONFIG = ROOT / 'delivery_defaults.json'
 SUPPORTED = {'bilibili', 'douyin'}
+
+
+def worker_defaults(config=None):
+    data = read_json(CONFIG, {}) if config is None else (config or {})
+    return dict(data.get('worker') or {})
+
+
+def default_remote(worker=None):
+    """Return configured secondary Mac only when remote_enabled is not False."""
+    worker = worker_defaults() if worker is None else (worker or {})
+    if worker.get('remote_enabled') is False:
+        return ''
+    return (worker.get('remote') or '').strip()
+
+
+def remote_reachable(host, key=None, timeout=5):
+    """Fast non-interactive SSH probe so an offline secondary Mac never stalls a batch."""
+    if not host:
+        return False
+    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={int(timeout)}']
+    if key:
+        cmd += ['-i', str(Path(key).expanduser())]
+    cmd += [host, 'true']
+    try:
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=max(int(timeout) + 3, 5)).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_remote(cli_remote=None, batch_remote=None, *, local=False, defaults=None, key=None, probe=False):
+    """Resolve effective remote host: --local > --remote > batch queue > delivery_defaults (when enabled)."""
+    if local:
+        return ''
+    worker = worker_defaults() if defaults is None else (defaults or {})
+    host = (cli_remote or batch_remote or default_remote(worker) or '').strip()
+    if not host:
+        return ''
+    if probe and not remote_reachable(host, key=key or worker.get('key')):
+        print(f'⚠ 副机 {host} 当前不可达，自动切换为本机单跑', flush=True)
+        return ''
+    return host
 
 
 def single_channel_pipeline():

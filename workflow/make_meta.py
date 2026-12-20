@@ -23,7 +23,10 @@ from llm import chat_json, vision_json  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 TITLE_PREFIX = "[4K60帧/Hi-Res]"
-from workflow.templates import TITLE_MAX, DESC_MIN, DESC_MAX as INTRO_MAX, INTRO_FLOORS, normalize_tags
+from workflow.templates import (
+    TITLE_MAX, DESC_MIN, DESC_MAX as INTRO_MAX, INTRO_FLOORS,
+    UP_COMMENT_MIN, UP_COMMENT_MAX, normalize_tags,
+)
 
 SYSTEM_PROMPT = """你是 B 站音乐 UP 主「朝阳Adele」的投稿编辑。根据给出的原视频信息，输出 JSON：
 {
@@ -60,6 +63,7 @@ SYSTEM_PROMPT = """你是 B 站音乐 UP 主「朝阳Adele」的投稿编辑。�
 - 艺人英文名用官方英文/罗马字（如 Thelma Aoyama）
 - intro_song、intro_performance 不引用歌词
 - 不要介绍视频本身的制作（字幕收录了什么、字幕颜色/样式、4K/60帧/画质处理等），观众不需要；只写歌和演出
+- 平台合规表达（硬性要求）：简介面向国内视频平台公开展示，严禁出现“毒品、可卡因、海洛因、冰毒、大麻、吸毒、贩毒、嗑药、致幻剂、自杀、自残、割腕、色情、情色、脱衣舞、枪杀、屠杀、脏话粗口”等敏感红线词；即使解读歌曲隐喻、媒体双重解读或暗黑情绪，也必须使用克制优雅的乐评表达（例如用“难以戒断的危险诱惑”“令人麻木又沉溺的依赖感”“失控的派对狂欢”“情绪低谷与自我挣扎”等替代）
 - tags 提供相关候选词，最多12个，不重复，每个最多20字符，中文为主，包含本曲歌手、歌曲、演出／节目及相关音乐与字幕标签；不编造、不用无关词凑数"""
 
 
@@ -153,8 +157,10 @@ def media_material(notes, lyrics):
 
 
 def intro_text(gen):
-    """简介正文：歌曲介绍 + 演出介绍 + 歌词介绍，空行分开。"""
-    return "\n\n".join(x.strip() for x in (gen.get("intro_song"), gen.get("intro_performance"), gen.get("intro_lyrics")) if x)
+    """简介正文：歌曲介绍 + 演出介绍 + 歌词介绍，空行分开（自动过滤平台红线词为克制乐评表达）。"""
+    from workflow.compliance import sanitize_intro_text
+    raw = "\n\n".join(x.strip() for x in (gen.get("intro_song"), gen.get("intro_performance"), gen.get("intro_lyrics")) if x)
+    return sanitize_intro_text(raw)
 
 
 
@@ -240,6 +246,148 @@ def fit_intro(gen, label=""):
     return gen
 
 
+UP_COMMENT_LIVE_PROMPT = """你是 B 站欧美音乐现场频道的 UP 主，正在写这条现场视频的置顶评论。
+要求：
+1. 只基于给出的「第一部分：歌曲背景」和「第二部分：本次演出」的已核对事实进行浓缩，绝不编造日期、奖项、榜单、场馆或未提及的细节。
+2. 结构：先用 1–2 句点出歌曲背景与音乐风格，再用 1–2 句写本次现场最具画面感的舞台/氛围亮点，最后用 1 句自然轻松的提问邀请粉丝在评论区互动。
+3. 字数严格控制在 120–160 字（单段纯文本，不换行，不带任何标签/话题/Markdown/表情符号，不提画质/字幕制作）。
+4. 语气像懂音乐的同好 UP 主，自然顺口，可自然使用给定的歌手中文昵称，避免生硬的百科腔。
+只输出严格 JSON：{"up_comment": "..."}"""
+
+UP_COMMENT_MV_PROMPT = """你是 B 站欧美音乐频道的 UP 主，正在写这支官方 MV 的置顶评论。
+要求：
+1. 只基于给出的「第一部分：歌曲背景」「第二部分：MV 视觉美学」和「第三部分：歌词解读」的已核对事实进行浓缩，绝不编造日期、奖项、榜单或未提及的细节。
+2. 结构：先用 1 句点出歌曲背景与风格，再用 1 句凝练 MV 的视觉美学/镜头质感，再用 1–2 句提炼最戳心的核心歌词意象，最后用 1 句自然轻松的提问邀请粉丝在评论区互动。
+3. 字数严格控制在 150–195 字（单段纯文本，不换行，不带任何标签/话题/Markdown/表情符号，不提画质/字幕制作）。
+4. 语气像懂音乐的同好 UP 主，自然顺口，可自然使用给定的歌手中文昵称，避免生硬的百科腔。
+只输出严格 JSON：{"up_comment": "..."}"""
+
+
+def _clean_up_comment(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _split_cn_sentences(text):
+    return [s.strip() for s in re.findall(r"[^。！？!?]+[。！？!?]?", str(text or "")) if s.strip()]
+
+
+def fallback_up_comment(intro, *, is_mv=False):
+    """Deterministic sentence-level condensation when LLM is unavailable."""
+    song = _clean_up_comment((intro or {}).get("song"))
+    perf = _clean_up_comment((intro or {}).get("performance"))
+    lyrics = _clean_up_comment((intro or {}).get("lyrics"))
+    chunks = []
+    for text, limit in ((song, 1), (perf, 1), (lyrics, 1) if is_mv else ("", 0)):
+        if not text or not limit:
+            continue
+        sents = _split_cn_sentences(text)
+        picked = "".join(sents[:limit]).strip() if sents else text[:75]
+        if picked:
+            chunks.append(picked)
+    if not chunks:
+        return ""
+    ending = "哪一幕画面或哪句歌词最戳你？" if is_mv else "这场现场哪个瞬间最让你惊艳？"
+    body = "".join(chunks)
+    if len(body) + len(ending) > UP_COMMENT_MAX:
+        sents = _split_cn_sentences(body)
+        acc = ""
+        for s in sents:
+            if len(acc) + len(s) + len(ending) <= UP_COMMENT_MAX:
+                acc += s
+        body = acc or body[:UP_COMMENT_MAX - len(ending)]
+    return (body + ending).strip()
+
+
+def generate_up_comment(intro, *, artist_name="", song_title="", is_mv=False, label="UP主评论"):
+    """Generate a concise UP owner pinned comment from intro.song + intro.performance (+ intro.lyrics for MV)."""
+    intro = intro or {}
+    song_part = (intro.get("song") or "").strip()
+    perf_part = (intro.get("performance") or "").strip()
+    lyrics_part = (intro.get("lyrics") or "").strip()
+    if not (song_part or perf_part):
+        return ""
+    system = UP_COMMENT_MV_PROMPT if is_mv else UP_COMMENT_LIVE_PROMPT
+    payload = [
+        f"歌名：{song_title or '未知'}",
+        f"歌手称呼：{artist_name or '未知'}",
+        f"视频类型：{'官方MV' if is_mv else '现场演出'}",
+        f"\n【第一部分：歌曲背景】\n{song_part}",
+        f"\n【第二部分：{'MV 视觉与画面' if is_mv else '本次演出与舞台'}】\n{perf_part}",
+    ]
+    if is_mv and lyrics_part:
+        payload.append(f"\n【第三部分：歌词解读】\n{lyrics_part[:900]}")
+    user = "\n".join(payload)
+    best = ""
+    for attempt in range(3):
+        try:
+            res = chat_json(system, user, temperature=0.4 if attempt == 0 else 0.3,
+                            label=f"{label}" + (f" 重试{attempt}" if attempt else ""))
+        except Exception as exc:
+            print(f"  {label} LLM 生成失败（{str(exc)[:80]}），使用规则浓缩兜底", flush=True)
+            return fallback_up_comment(intro, is_mv=is_mv)
+        comment = _clean_up_comment((res or {}).get("up_comment"))
+        if UP_COMMENT_MIN <= len(comment) <= UP_COMMENT_MAX:
+            return comment
+        if comment and (not best or abs(len(comment) - 160) < abs(len(best) - 160)):
+            best = comment
+        user = ("\n".join(payload)
+                + f"\n\n上一版共 {len(comment)} 字，超出目标范围，请调整至 "
+                + ("150–195" if is_mv else "120–160") + " 字之间，保持完整句子与自然互动收尾。")
+    if best and len(best) <= UP_COMMENT_MAX:
+        return best
+    return fallback_up_comment(intro, is_mv=is_mv)
+
+
+def _intro_from_desc(desc):
+    paras = [p.strip() for p in re.split(r"\n\s*\n", str(desc or "").strip()) if p.strip()]
+    if len(paras) >= 3:
+        return {"song": paras[0], "performance": paras[1], "lyrics": "\n\n".join(paras[2:])}
+    if len(paras) == 2:
+        return {"song": paras[0], "performance": paras[1], "lyrics": ""}
+    if len(paras) == 1:
+        return {"song": paras[0], "performance": "", "lyrics": ""}
+    return {}
+
+
+def ensure_up_comment(directory, *, force=False, use_llm=True):
+    """Ensure a song directory has a persisted up_comment in post_draft.json or post/<name>.json."""
+    d = Path(directory)
+    single_path = d / "post" / f"{d.name}.json"
+    draft_path = d / "post_draft.json"
+    bili_path = d / "post/bili_upload.json"
+    target_path = single_path if single_path.is_file() else (draft_path if draft_path.is_file() else None)
+    post = json.loads(target_path.read_text()) if target_path else {}
+    bili = json.loads(bili_path.read_text()) if bili_path.is_file() else {}
+    existing = _clean_up_comment(post.get("up_comment") or bili.get("UP主评论"))
+    if existing and not force:
+        return existing
+    intro = post.get("intro") or {}
+    if not (intro.get("song") or intro.get("performance")):
+        intro = _intro_from_desc(bili.get("简介") or post.get("intro_text"))
+    if not (intro.get("song") or intro.get("performance")):
+        return ""
+    from post_bili.rating_danmaku import artist_candidates, is_mv
+    mv = is_mv(song=d, receipt={"title": bili.get("标题") or post.get("title") or ""})
+    candidates = artist_candidates(song=d, receipt={"title": bili.get("标题") or post.get("title") or ""})
+    artist_label = " / ".join(candidates[:2])
+    song_title = (post.get("song") or {}).get("title") or d.name
+    if use_llm:
+        comment = generate_up_comment(intro, artist_name=artist_label, song_title=song_title,
+                                      is_mv=mv, label=f"UP主评论 {d.name}")
+    else:
+        comment = fallback_up_comment(intro, is_mv=mv)
+    if comment:
+        if target_path:
+            post["up_comment"] = comment
+            from workflow.live.paths import write_json
+            write_json(target_path, post)
+        if bili_path.is_file():
+            bili["UP主评论"] = comment
+            from post_bili.upload import dump
+            bili_path.write_text(dump(bili))
+    return comment
+
+
 def reintro(name, note=None):
     """已有投稿只重写介绍（歌曲 + 演出 + 歌词三段），标题、歌名、标签不动。"""
     d = ROOT / "posts" / name
@@ -260,6 +408,13 @@ def reintro(name, note=None):
     user += media_material(notes, lyrics_material(d / "lyrics.txt", d / "zh_cache.json"))
     gen = generate_intro(user, label=f"介绍 {name}")
     post["intro"] = {"song": gen.get("intro_song"), "performance": gen.get("intro_performance"), "lyrics": gen.get("intro_lyrics")}
+    from post_bili.rating_danmaku import artist_candidates, is_mv
+    mv = is_mv(song=d, receipt={"title": post.get("title") or ""})
+    cands = artist_candidates(song=d, receipt={"title": post.get("title") or ""})
+    post["up_comment"] = generate_up_comment(
+        post["intro"], artist_name=" / ".join(cands[:2]),
+        song_title=(post.get("song") or {}).get("title") or name, is_mv=mv, label=f"UP主评论 {name}",
+    )
     dst.write_text(json.dumps(post, ensure_ascii=False, indent=2) + "\n")
     return post["intro"]
 
@@ -272,7 +427,9 @@ def retitle(name):
     f = chat_json(TITLE_FIELDS_PROMPT, json.dumps(info, ensure_ascii=False, indent=2), temperature=0.2, label="标题字段")
     song = post.get("song") or {}
     perf = post.get("performance") or {}
-    song.update({"artist_zh": f.get("artist_zh") or song.get("artist_zh"),
+    from workflow.artist_credit import canonical_artist_zh
+    artist_en = f.get("artist_en") or song.get("artist")
+    song.update({"artist_zh": canonical_artist_zh(artist_en) or f.get("artist_zh") or song.get("artist_zh"),
                  "title_zh": subs_title_zh(ROOT / "posts" / name) or f.get("song_title_zh") or ""})
     perf.update({"event_zh": f.get("event_zh"), "event_en": f.get("event_en")})
     post["song"], post["performance"] = song, perf
@@ -319,6 +476,9 @@ def main():
     user += media_material(notes, lyrics_material(d / "lyrics.txt", d / "zh_cache.json"))
 
     gen = generate_intro(user, label="元数据")
+    from workflow.artist_credit import canonical_artist_zh
+    if canonical_artist_zh(gen.get("artist_en")):
+        gen["artist_zh"] = canonical_artist_zh(gen.get("artist_en"))
     title = build_title(gen.get("artist_zh"), gen.get("artist_en"), gen.get("song_title") or "",
                         subs_title_zh(ROOT / "posts" / a.name) or gen.get("song_title_zh"), gen.get("event_zh"), gen.get("event_en"), subs_tag(langs))
 
@@ -348,6 +508,13 @@ def main():
             "performance": gen.get("intro_performance"),
             "lyrics": gen.get("intro_lyrics"),
         },
+        "up_comment": generate_up_comment(
+            {"song": gen.get("intro_song"), "performance": gen.get("intro_performance"), "lyrics": gen.get("intro_lyrics")},
+            artist_name=gen.get("artist_zh") or gen.get("artist_en") or "",
+            song_title=gen.get("song_title") or a.name,
+            is_mv=bool(re.search(r"official\s+(?:music\s+)?video|\bmv\b|官方\s*mv", f"{title} {meta.get('title') or ''}", re.I)),
+            label=f"UP主评论 {a.name}",
+        ),
         "tags": generate_tags(gen.get("tags"), gen.get("artist_en"), gen.get("song_title"), gen.get("event")),
         "subtitles": langs,
         "spec": {"resolution": "3840x2160", "fps": 60, "audio": "FLAC 48kHz/24bit (Hi-Res)"},

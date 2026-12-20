@@ -30,14 +30,49 @@ def validate_url(url, genius=False):
     return url
 
 
+VIDEO_SUFFIX = re.compile(
+    r"\s+(?:[-–—|]\s*)?(?:M\s*[/／⧸]\s*V|(?:exclusive\s+)?dance\s+(?:performance|practice)"
+    r"(?:\s+video)?|exclusive\s+performance\s+video)"
+    r"(?:\s*\(\s*(?:moving|fixed)\s+ver\.?\s*\))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def without_video_suffix(title):
+    """Remove explicit upload-format markers while preserving the song version."""
+    base = VIDEO_SUFFIX.sub("", title).strip()
+    return base.strip(" \"'“”‘’") if base and base != title.strip() else title
+
+
 def clean_title(title):
     title = re.sub(r"【\s*MV\s*(?:full|short)?\s*】", "", title, flags=re.I)
+    title = without_video_suffix(title)
     # 只清理视频格式标签，保留 remix / acoustic 等歌曲版本信息。
     noise = r"official|music video|lyric(?:s)?(?: video)?|visuali[sz]er|audio|video|4k|8k|hd|hq|1080p|720p|mv|字幕|live|explicit|clean version"
     title = re.sub(r"[\[(]([^\])]+)[\])]", lambda m: "" if re.search(
         rf"\b(?:{noise})\b", m[1], re.I) else m[0], title)
     title = re.sub(rf"\s*\|\s*(?:{noise}).*$", "", title, flags=re.I)
     return re.sub(r"\s+", " ", title).strip(" \"'“”")
+
+
+GUEST_SPLIT = re.compile(r"\s*(?:&|,|\band\b|\bx\b|×|\bwith\b|\bfeat(?:uring)?\.?|\bft\.?)\s*", re.I)
+
+
+def credited_guests(title, artist):
+    """“A & B – 歌名”这类标题前缀里除主歌手以外的合作者。
+
+    identify_song 在主歌手已知时只留歌名，合作者就丢了；而合唱版（Remix、现场合唱）的歌词常和单人版不同。
+    这里把合作者单独取出来，只用于找对版本的参考歌词，不改投稿标题和封面。"""
+    head = re.split(r"\s+[-–—]\s+", re.sub(r"\s*\|.*$", "", title or ""), maxsplit=1)
+    if len(head) != 2 or not artist or normalized(artist) not in normalized(head[0]):
+        return []
+    mine = normalized(artist)
+    guests = []
+    for name in GUEST_SPLIT.split(head[0]):
+        name = name.strip(" \"'“”")
+        if name and normalized(name) not in mine and mine not in normalized(name) and name not in guests:
+            guests.append(name)
+    return guests
 
 
 def identify_song(info):
@@ -58,7 +93,9 @@ def identify_song(info):
     parts = re.split(r"\s+[-–—/]\s+", title, maxsplit=1)
     if len(parts) == 2:
         credited = re.sub(r"\s*\[(?:公式|official)\]\s*$", "", parts[1], flags=re.I).strip()
-        if artist and normalized(credited) == normalized(artist):
+        credited_base = re.sub(r"\s*(?:\(|\[)?\s*(?:feat\.?|ft\.?|featuring)\b[^)\]]*(?:\)|\])?\s*$",
+                               "", credited, flags=re.I).strip()
+        if artist and normalized(credited_base) == normalized(artist):
             return clean_title(parts[0]), artist
         return clean_title(parts[1]), artist or parts[0].strip()
     # 普通上传者不一定是歌手；只使用明确的艺人频道命名。

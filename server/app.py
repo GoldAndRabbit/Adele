@@ -32,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from workflow.templates import BILI_COVER_SIZES
+from workflow.compliance import effective_compliance
 from workflow.vertical_post import posting_inputs, caption as vertical_post_caption, cover_attachment, replace_cover_selection, submission, SHANGHAI
 from workflow.subtitle_spelling import display_english
 from workflow.live import review  # noqa: E402
@@ -40,14 +41,23 @@ from workflow.letterbox import content_box, logo_corner  # noqa: E402
 from workflow.live.paths import CONCERTS, REVIEW_REVISION, Concert, write_json  # noqa: E402
 from server.metadata import read_json  # noqa: E402
 from workflow.youtube_identity import source_youtube_ids
+from server.artist_tiers import (
+    VARIOUS_ARTISTS_ID,
+    VARIOUS_ARTISTS_LABEL,
+    artist_profile,
+    canonical_artist,
+    concert_tier2_title,
+)
 from server.library_order import track_dates  # noqa: E402
 from workflow.delivery_config import products_ready, render_platforms  # noqa: E402
 from workflow.live.singles import production_day  # noqa: E402
 
 from server.selection_preview import refined_song_assets, workflow_singles_index, router as selection_preview_router
+from music_gen.server import router as music_gen_router
 
 app = FastAPI(title="adele review")
 app.include_router(selection_preview_router)
+app.include_router(music_gen_router)
 
 
 def concert_display_title(info, slug, *, year_first=False):
@@ -84,8 +94,7 @@ GROUP_ARTIST_ALIASES = {"Giovanni Zarrella & Ricchi e Poveri": "Ricchi e Poveri"
 
 
 def group_artist(it):
-    artist = single_artist(it)
-    return GROUP_ARTIST_ALIASES.get(artist, artist)
+    return canonical_artist(single_artist(it))
 
 
 def single_group(it):
@@ -136,7 +145,23 @@ def review_track_fields(source, item, slug):
         version = read_json(source.info, {}).get("title")
         if version and version != title:
             title = f"{title} · {version}"
-    return {"name": name, "title": title, **({"current_batch": True} if item.get("current_batch") else {})}
+    return {
+        "name": name,
+        "title": title,
+        **({"current_batch": True} if item.get("current_batch") else {}),
+        **({"selection_batch": item["selection_batch"]} if item.get("selection_batch") else {}),
+    }
+
+
+def _batch_sort_rank(batch):
+    if not batch:
+        return (2, 0)
+    text = str(batch)
+    digits = re.sub(r"[^0-9]", "", text)
+    date_order = -int(digits) if digits else -1
+    if text.startswith("新品"):
+        return (0, date_order)
+    return (1, date_order)
 
 
 def selection_library_entries(slug=None):
@@ -162,13 +187,237 @@ def song(c, name):
         it = c.item(name)
     except KeyError:
         raise HTTPException(404, "没有这首歌")
-    if it["kind"] != "song":
+    if it["kind"] not in ("song", "full_concert"):
         raise HTTPException(400, "过场不审核")
     return it
 
 
 def has_picked_cover(d):
     return any((d / "post").glob("*_cover_picked_*.png"))
+
+
+def bili_post_ready(directory):
+    return bool(read_json(directory / "post/bili_upload.json", {}).get("标题"))
+
+
+def bili_publish_info(directory):
+    pub = read_json(Path(directory) / "post/publish.json", {})
+    bvid = (pub.get("bvid") or "").strip()
+    if not bvid:
+        return None
+    return {
+        "bvid": bvid,
+        "aid": pub.get("aid"),
+        "url": f"https://www.bilibili.com/video/{bvid}",
+        "embed_url": f"https://player.bilibili.com/player.html?bvid={bvid}&high_quality=1&danmaku=0&autoplay=0",
+        "submitted_at": pub.get("submitted_at"),
+    }
+
+
+_DANMAKU_WIDGET_STATUS = {
+    "verified": ("已生效", "ok"),
+    "already_present": ("已存在", "ok"),
+    "pending_verification": ("待核验", "warn"),
+    "not_playable": ("待播放", "warn"),
+    "too_short": ("时长不足", "muted"),
+    "existing_rating": ("已有其他评分", "muted"),
+    "other_rating": ("时间冲突", "muted"),
+    "existing_vote": ("已有其他投票", "muted"),
+    "other_vote": ("已有其他投票", "muted"),
+    "existing_guide": ("已有其他引导", "muted"),
+    "other_guide": ("时间冲突", "muted"),
+    "existing_pinned": ("已有其他置顶", "muted"),
+    "comment_disabled": ("评论区已关", "muted"),
+    "comment_skipped": ("无简介跳过", "muted"),
+    "offline": ("稿件已下线", "muted"),
+    "not_configured": ("未配置", "muted"),
+    "queued": ("排队中", "warn"),
+}
+
+_DANMAKU_GROUP_LABELS = {
+    "vibe": "Vibe 体感",
+    "lyrics": "歌词体感",
+    "feel": "听感后劲",
+    "fan": "粉丝团建",
+    "art": "艺术美学",
+    "mv_art": "MV 视觉美学",
+    "replay": "私藏重温",
+}
+
+
+def _fmt_mmss(total):
+    if total is None:
+        return None
+    sec = max(0, int(total))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _fmt_span(start, duration):
+    if start is None:
+        return None
+    return f"{_fmt_mmss(start)}–{_fmt_mmss(int(start) + duration)}"
+
+
+def _fmt_shanghai(iso_text):
+    if not iso_text:
+        return None
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        dt = datetime.fromisoformat(str(iso_text).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        return dt.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
+    except ValueError:
+        return str(iso_text)
+
+
+def bili_danmaku_info(directory):
+    """Return interactive danmaku (rating, vote, follow guide) status and content for a song."""
+    from post_bili import rating_danmaku as dm
+    from post_bili import rating_danmaku_queue as dm_queue
+
+    pub = read_json(Path(directory) / "post/publish.json", {})
+    bvid = (pub.get("bvid") or "").strip()
+    aid = pub.get("aid")
+    if not bvid and not (type(aid) is int and aid > 0):
+        return {"state": "not_published", "tone": "muted", "label": "未投稿"}
+
+    job = None
+    for key in (bvid, f"av{aid}" if type(aid) is int and aid > 0 else None):
+        if key:
+            candidate = read_json(dm_queue.QUEUE / f"{key}.json")
+            if candidate:
+                job = candidate
+                break
+    if not job:
+        return {"bvid": bvid or None, "state": "not_queued", "tone": "muted", "label": "未入队"}
+
+    result = job.get("result") or {}
+    has_vote = "vote" in job
+    has_guide = "guide" in job
+    has_comment = "comment" in job
+    finished = dm.is_job_finished(job)
+
+    # Rating widget
+    res_rating = result.get("rating") if isinstance(result.get("rating"), dict) else None
+    if res_rating is None and result.get("status"):
+        res_rating = {
+            "status": result.get("status"),
+            "start": result.get("start"),
+            "title": result.get("title"),
+            "type": result.get("type"),
+        }
+    r_status = (res_rating or {}).get("status") or "queued"
+    r_label, r_tone = _DANMAKU_WIDGET_STATUS.get(r_status, (r_status, "muted"))
+    r_start = (res_rating or {}).get("start") if (res_rating or {}).get("start") is not None else job.get("start")
+    rating = {
+        "status": r_status,
+        "label": r_label,
+        "tone": r_tone,
+        "start": r_start,
+        "time": _fmt_span(r_start, 5),
+        "title": (res_rating or {}).get("title") or dm.TITLE,
+        "style": "爱心",
+    }
+
+    # Vote widget
+    if has_vote:
+        v_spec = job["vote"]
+        res_vote = result.get("vote") if isinstance(result.get("vote"), dict) else {}
+        v_status = res_vote.get("status") or "queued"
+        v_label, v_tone = _DANMAKU_WIDGET_STATUS.get(v_status, (v_status, "muted"))
+        v_start = res_vote.get("start") if res_vote.get("start") is not None else v_spec.get("start")
+        group = v_spec.get("group")
+        vote = {
+            "status": v_status,
+            "label": v_label,
+            "tone": v_tone,
+            "start": v_start,
+            "time": _fmt_span(v_start, dm.VOTE_DURATION),
+            "question": res_vote.get("question") or v_spec.get("question") or "",
+            "options": res_vote.get("options") or v_spec.get("options") or [],
+            "sync_comment": bool(res_vote.get("sync_comment", v_spec.get("sync_comment", True))),
+            "is_mv": bool(v_spec.get("is_mv")),
+            "group": group,
+            "group_label": _DANMAKU_GROUP_LABELS.get(group, ""),
+            "template_id": v_spec.get("template_id"),
+        }
+    else:
+        vote = {"status": "not_configured", "label": "未配置", "tone": "muted"}
+
+    # Guide widget
+    if has_guide:
+        g_spec = job["guide"]
+        res_guide = result.get("guide") if isinstance(result.get("guide"), dict) else {}
+        g_status = res_guide.get("status") or "queued"
+        g_label, g_tone = _DANMAKU_WIDGET_STATUS.get(g_status, (g_status, "muted"))
+        g_start = res_guide.get("start") if res_guide.get("start") is not None else g_spec.get("start")
+        countdown = res_guide.get("fallback_countdown") or g_spec.get("fallback_countdown") or dm.GUIDE_FALLBACK_COUNTDOWN
+        guide = {
+            "status": g_status,
+            "label": g_label,
+            "tone": g_tone,
+            "start": g_start,
+            "time": _fmt_span(g_start, dm.GUIDE_DURATION),
+            "style": "仅关注",
+            "fallback_countdown": countdown,
+            "used_fallback": bool(res_guide.get("used_fallback")),
+        }
+    else:
+        guide = {"status": "not_configured", "label": "未配置", "tone": "muted"}
+
+    # Pinned UP comment widget
+    if has_comment:
+        c_spec = job["comment"]
+        res_comment = result.get("comment") if isinstance(result.get("comment"), dict) else {}
+        c_text = res_comment.get("text") or c_spec.get("text") or ""
+        c_status = res_comment.get("status") or ("queued" if c_text else "queued")
+        c_label, c_tone = _DANMAKU_WIDGET_STATUS.get(c_status, (c_status, "muted"))
+        if c_status == "queued" and not c_text:
+            c_label = "排队待生成"
+        comment = {
+            "status": c_status,
+            "label": c_label,
+            "tone": c_tone,
+            "text": c_text,
+            "pinned": bool(res_comment.get("pinned", c_spec.get("pin", True))),
+            "rpid": res_comment.get("rpid"),
+        }
+    else:
+        comment = {"status": "not_configured", "label": "未配置", "tone": "muted"}
+
+    # Overall summary
+    overall_status = result.get("status")
+    if finished:
+        if has_vote and has_guide:
+            if overall_status in dm.COMPLETE:
+                state, label, tone = "done", "已全部生效", "ok"
+            else:
+                state, label, tone = "partial", "部分完成", "warn"
+        else:
+            state, label, tone = "legacy_only", "仅评分生效", "warn"
+    elif overall_status == "pending_verification":
+        state, label, tone = "pending_verification", "待重载核验", "warn"
+    elif overall_status == "not_playable":
+        state, label, tone = "not_playable", "等待播放就绪", "warn"
+    else:
+        state, label, tone = "queued", "队列处理中" if job.get("attempts") else "排队中", "warn"
+
+    return {
+        "bvid": job.get("bvid") or bvid,
+        "state": state,
+        "label": label,
+        "tone": tone,
+        "attempts": job.get("attempts") or 0,
+        "checked_at": _fmt_shanghai(result.get("checked_at")),
+        "rating": rating,
+        "vote": vote,
+        "guide": guide,
+        "comment": comment,
+    }
 
 
 def saved_cover_id(d, candidates):
@@ -214,27 +463,37 @@ def song_summary(c, it, segs, rv):
         seg = {**seg, "start": source_info["slice"][0], "end": source_info["slice"][1]}
     st = review.song_status(c, it)
     draft = read_json(d / "post_draft.json", {})
-    posting_draft, concert_name, artist_zh = posting_inputs(c, it, draft)
-    caption = vertical_post_caption(posting_draft, concert_name, artist_zh)
+    try:
+        posting_draft, concert_name, artist_zh = posting_inputs(c, it, draft)
+        caption = vertical_post_caption(posting_draft, concert_name, artist_zh)
+    except Exception:
+        posting_draft, concert_name, artist_zh, caption = {}, "", "", None
     entry = rv["songs"].get(it["name"], {})
     covers = cover_candidates(d)
     chosen = next((x for x in covers if x["id"] == entry.get("cover")), None)
     selected = selected_portrait_cover(d)
     attachment = cover_attachment(d, selected)
+    try:
+        douyin_sub = None if (it.get("kind") == "full_concert" or not posting_draft) else submission(posting_draft, concert_name, artist_zh)
+    except Exception:
+        douyin_sub = None
     return {
         "idx": it["idx"], "name": it["name"], "title": display_title(it), "notes": it.get("notes"), "artist": it.get("artist"),
         "fps": source_info.get("fps") or read_json(c.info, {}).get("fps"),
-        "start": seg.get("start"), "end": seg.get("end"), "confidence": seg.get("confidence"),
+        "start": 0.0 if it.get("kind") == "full_concert" else seg.get("start"),
+        "end": read_json(c.info, {}).get("duration") if it.get("kind") == "full_concert" else seg.get("end"),
+        "confidence": 1.0 if it.get("kind") == "full_concert" else seg.get("confidence"),
         "flags": seg.get("flags", []), "manual": bool(seg.get("manual")),
         "stage": st["stage"], "review": st["review"], "needs_refine": st["needs_refine"],
         "post_ready": bool(caption and attachment), "douyin_caption": caption,
-        "douyin_submission": submission(posting_draft, concert_name, artist_zh),
+        "douyin_submission": douyin_sub,
         "subtitles_ready": (d / "subs/lyrics.ass").is_file() and (d / "subs/lyrics.ass").stat().st_size > 0,
         "portrait_release_ready": bool(portrait_release(d)),
         "dual_products_ready": dual_products_ready(d),
         "platform_covers_ready": platform_covers_ready(d),
         "portrait_cover_selected": bool(selected),
         "cover_selected": bool(entry.get("cover")) or has_picked_cover(d),
+        "compliance": effective_compliance(d),
         "thumb": media_url(c, it["name"], (chosen or covers[0])["file"]) if covers else None,
     }
 
@@ -303,18 +562,32 @@ def exp_data(d, ass_url):
     xrows.sort(key=lambda r: (r["start_ms"] is None, r["start_ms"] or 0))
     # 翻译（song_translation_workflow：translation/result.json）：按时间 + 原文对回每一行
     tr = read_json(x / "translation" / "result.json", {}) or {}
+    soften_rep = read_json(d / "reports/compliance_soften.json", {}) or {}
+    soften_rewrites = soften_rep.get("rewrites") or []
     if tr.get("units"):
         notes = {int(k): v for k, v in tr.get("final_notes", tr.get("notes") or {}).items()}
         for r in xrows:
             # 原文比较前统一空白（日文歌词里有全角空格，字幕文件里是半角）
             rt = caption_key(r["text"])
             m = next((u for u in tr["units"] if abs(u["start"] - (r["start_ms"] or 0)) < 60 and caption_key(u["orig"]) == rt), None)
+            if m is None and r.get("start_ms") is not None:
+                m = next((u for u in tr["units"] if abs(u["start"] - r["start_ms"]) < 60), None)
             if m:
                 r.update({"zh": m.get("v1", r.get("zh", "")), "zh2": m.get("v2_final", m.get("v2", "")), "zh_issues": m.get("issues", []),
                           "zh_locked": m.get("locked", False), "unit": m["i"], "note": notes.get(m["i"], ""),
-                          "zh3": m.get("v3_final", "")})
+                          "zh3": m.get("v3_final", m.get("v3", ""))})
+                if m.get("softened"):
+                    r.update({"softened": True, "orig_before": m.get("orig_before", ""), "zh_before": m.get("zh_before", "")})
                 if m.get("dropped"):   # 幻听：不出字幕，表格里也不显示翻译
                     r.update({"removed": True, "verdict": "unconfirmed", "strategy": m["dropped"], "zh": "", "zh2": "", "note": ""})
+    if soften_rewrites:
+        for r in xrows:
+            sm = r.get("start_ms")
+            if sm is None or r.get("softened"):
+                continue
+            hit = next((rw for rw in soften_rewrites if abs(int(rw.get("start_ms", -99999)) - int(sm)) < 80), None)
+            if hit:
+                r.update({"softened": True, "orig_before": hit.get("orig_before", ""), "zh_before": hit.get("zh_before", "")})
     # Instrumental notes and legacy cues may have no matching ASR row.
     for cue in note_events:
         text = cue["orig"]
@@ -446,6 +719,160 @@ async def library_events():
                              headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/api/library/tree")
+def get_library_tree(fresh: bool = False):
+    """Fast 3-tier navigation tree: Artists (3★→2★→1★ + Various) -> Collections ({yyyy}-Name / MV&精选) -> Tracks."""
+    snapshot = review_snapshot("library-tree-v1")
+    return snapshot.get(build_library_tree, 60, force=fresh)
+
+
+def build_library_tree():
+    """Build lightweight 3-tier tree without scanning external-disk product/cover files."""
+    artists_map: dict[str, dict] = {}
+    mv_collections: dict[str, dict] = {}
+
+    def ensure_artist(raw_artist: str) -> dict:
+        prof = artist_profile(raw_artist)
+        aid = VARIOUS_ARTISTS_ID if prof["is_various"] else artist_slug(prof["name"])
+        node = artists_map.get(aid)
+        if node is None:
+            node = {
+                "id": aid,
+                "name": prof["name"],
+                "nickname": prof["nickname"],
+                "star": prof["star"],
+                "fame_score": prof["fame_score"],
+                "yt_subs_m": prof["yt_subs_m"],
+                "ig_m": prof["ig_m"],
+                "is_various": prof["is_various"],
+                "concerts": [],
+                "mv_collection": None,
+            }
+            artists_map[aid] = node
+        return node
+
+    def ensure_mv_collection(raw_artist: str) -> dict:
+        node = ensure_artist(raw_artist)
+        if node["mv_collection"] is None:
+            slug = artist_slug(node["name"])
+            col = {
+                "slug": slug,
+                "kind": "mv_selection",
+                "year": "",
+                "display_title": "MV&精选",
+                "tracks": [],
+                "aliases": [],
+            }
+            node["mv_collection"] = col
+            mv_collections[slug] = col
+        return node["mv_collection"]
+
+    def add_halftime_track(c, it):
+        node = ensure_artist(VARIOUS_ARTISTS_LABEL)
+        col = next((x for x in node["concerts"] if x["slug"] == HALFTIME_SLUG), None)
+        if col is None:
+            col = {
+                "slug": HALFTIME_SLUG,
+                "kind": "concert",
+                "year": "",
+                "display_title": HALFTIME_TITLE,
+                "tracks": [],
+            }
+            node["concerts"].append(col)
+        fields = review_track_fields(c, it, HALFTIME_SLUG)
+        col["tracks"].append({"name": fields["name"], "title": fields["title"], "notes": it.get("notes") or ""})
+
+    for c, info in library_projects():
+        items = [it for it in visible_items(c) if it["kind"] == "song"]
+        if c.slug == "singles" or standalone_single(c, info):
+            for it in items:
+                sg = single_group(it)
+                if sg == HALFTIME_SLUG:
+                    add_halftime_track(c, it)
+                else:
+                    col = ensure_mv_collection(group_artist(it))
+                    fields = review_track_fields(c, it, col["slug"])
+                    col["tracks"].append({"name": fields["name"], "title": fields["title"], "notes": it.get("notes") or ""})
+            continue
+        raw_artist = (info.get("artist") or "").strip()
+        if not raw_artist and c.slug.startswith("grammys_"):
+            raw_artist = VARIOUS_ARTISTS_LABEL
+        node = ensure_artist(raw_artist)
+        date_str = str(info.get("date") or "")
+        year = date_str[:4] if re.match(r"^\d{4}", date_str) else ""
+        if not year:
+            m_y = re.search(r"(19\d{2}|20\d{2})", c.slug)
+            year = m_y.group(1) if m_y else ""
+        tracks = [{"name": it["name"], "title": display_title(it), "notes": it.get("notes") or ""} for it in items]
+        fc = c.full_concert_item()
+        if fc is not None:
+            tracks = [{"name": fc["name"], "title": display_title(fc), "notes": "", "is_full_concert": True}, *tracks]
+        node["concerts"].append({
+            "slug": c.slug,
+            "kind": "concert",
+            "year": year,
+            "date": date_str,
+            "display_title": concert_tier2_title(info, c.slug),
+            "tracks": tracks,
+        })
+
+    for c, it in selection_library_entries():
+        col = ensure_mv_collection(group_artist(it))
+        col["tracks"].append({
+            "name": it["name"],
+            "title": display_title(it),
+            "notes": it.get("notes") or "",
+            **({"selection_batch": it["selection_batch"]} if it.get("selection_batch") else {}),
+        })
+
+    # Attach legacy alias slugs so old bookmarks resolve seamlessly
+    from server.artist_tiers import _tiers_cfg
+    for alias, canon in ((_tiers_cfg().get("aliases") or {}) | GROUP_ARTIST_ALIASES).items():
+        target = mv_collections.get(artist_slug(canon))
+        if target is not None:
+            aslg = artist_slug(alias)
+            if aslg != target["slug"] and aslg not in target["aliases"]:
+                target["aliases"].append(aslg)
+
+    artists_out = []
+    for node in artists_map.values():
+        concerts_sorted = sorted(
+            node["concerts"],
+            key=lambda x: (x.get("year") or "", x.get("date") or "", x["slug"]),
+            reverse=True,
+        )
+        # Per spec: MV&精选 placed at the END of that artist's concert list
+        collections = list(concerts_sorted)
+        if node["mv_collection"] is not None and node["mv_collection"]["tracks"]:
+            collections.append(node["mv_collection"])
+        if not collections:
+            continue
+        for col in collections:
+            col["song_count"] = len(col["tracks"])
+        artists_out.append({
+            "id": node["id"],
+            "name": node["name"],
+            "nickname": node["nickname"],
+            "star": node["star"],
+            "fame_score": node["fame_score"],
+            "yt_subs_m": node["yt_subs_m"],
+            "ig_m": node["ig_m"],
+            "is_various": node["is_various"],
+            "collection_count": len(collections),
+            "song_count": sum(col["song_count"] for col in collections),
+            "collections": collections,
+        })
+
+    # Sort Tier 1: 3★ -> 2★ -> 1★ (by fame_score desc), and 群星 / 颁奖礼 pinned at the very bottom
+    artists_out.sort(key=lambda a: (
+        1 if a["is_various"] else 0,
+        -a["star"],
+        -a["fame_score"],
+        a["name"].casefold(),
+    ))
+    return {"version": "three-tier-v1", "artists": artists_out}
+
+
 @app.get("/api/concerts")
 def list_concerts(progress: bool = False):
     snapshot = review_snapshot("concerts-order-v3")
@@ -468,7 +895,8 @@ def build_concert_index():
                 "portrait_preview_ready": live or baked,
                 "platform_covers_ready": platform_covers_ready(directory),
                 "dual_products_ready": dual_products_ready(directory),
-                "portrait_release_ready": bool(portrait_release(directory))}
+                "portrait_release_ready": bool(portrait_release(directory)),
+                "compliance": effective_compliance(directory)}
 
     out = []
     groups = {}
@@ -491,16 +919,22 @@ def build_concert_index():
                 slug = single_group(it)
                 add_single(it, track(c, it) | review_track_fields(c, it, slug), slug)
             continue
+        tracks = [track(c, it) for it in items]
+        fc = c.full_concert_item()
+        if fc is not None:
+            tracks = [{**track(c, fc), "is_full_concert": True}, *tracks]
         out.append({"slug": c.slug, "title": concert_display_title(info, c.slug, year_first=True), "artist": info.get("artist"),
                     "date": info.get("date"), "fps": info.get("fps"), "songs": len(c.song_items()),
-                    "tracks": [track(c, it) for it in items]})
+                    "tracks": tracks})
     for c, it in selection_library_entries():
         directory = c.song_dir(it)
         row = {"name": it["name"], "title": display_title(it), "notes": it.get("notes"),
+               **({"selection_batch": it["selection_batch"]} if it.get("selection_batch") else {}),
                **track_dates(c, it), "fps": read_json(directory / "song.json", {}).get("fps"),
                "portrait_preview_ready": bool(refined_song_assets(directory)), "selection_preview": True,
                "platform_covers_ready": platform_covers_ready(directory),
-               "dual_products_ready": dual_products_ready(directory)}
+               "dual_products_ready": dual_products_ready(directory),
+               "compliance": effective_compliance(directory)}
         add_single(it, row, artist_slug(group_artist(it)))
     for alias, artist in GROUP_ARTIST_ALIASES.items():
         if artist_slug(artist) in groups:
@@ -508,7 +942,9 @@ def build_concert_index():
     for group in groups.values():
         if group["kind"] == "artist":
             group["tracks"].sort(key=lambda row: (
-                not (row.get("current_batch") or row.get("selection_preview")), row["dual_products_ready"],
+                not (row.get("current_batch") or row.get("selection_preview")),
+                _batch_sort_rank(row.get("selection_batch")),
+                row["dual_products_ready"],
                 not row["portrait_preview_ready"] if row.get("selection_preview") else False,
             ))
     out.extend(sorted(groups.values(), key=lambda group: (group["kind"] != "event", group["title"].casefold())))
@@ -551,7 +987,12 @@ def review_song_entries(c, slug, songs=None):
             continue
         directory = source.song_dir(item)
         entries.append((source, item, dual_products_ready(directory), bool(refined_song_assets(directory))))
-    entries.sort(key=lambda entry: (entry[3] is None and not entry[1].get("current_batch"), entry[2], entry[3] is False))
+    entries.sort(key=lambda entry: (
+        entry[3] is None and not entry[1].get("current_batch"),
+        _batch_sort_rank(entry[1].get("selection_batch")),
+        entry[2],
+        entry[3] is False,
+    ))
     return entries
 
 
@@ -562,7 +1003,8 @@ def get_concert(slug: str, navigation: bool = False):
     seg = c.load("segments") or {}
     info = read_json(c.info, {})
     items = visible_items(c)
-    songs = [it for it in items if it["kind"] == "song"]
+    fc = None if getattr(c, "single_collection", None) else c.full_concert_item()
+    songs = ([fc] if fc is not None else []) + [it for it in items if it["kind"] == "song"]
     entries = review_song_entries(c, slug, songs)
     rows = [(source, it, review_track_fields(source, it, slug), ready, refined)
             for source, it, ready, refined in entries]
@@ -570,8 +1012,10 @@ def get_concert(slug: str, navigation: bool = False):
         songs = [it for _, it, _, _ in entries]
         item_rows = [{**fields, "idx": it["idx"], "kind": it["kind"]} for _, it, fields, _, _ in rows]
     else:
-        item_rows = [{"idx": it["idx"], "name": it["name"], "title": display_title(it), "kind": it["kind"]}
-                     for it in items]
+        item_rows = ([{"idx": 0, "name": fc["name"], "title": display_title(fc), "kind": "full_concert", "is_full_concert": True}] if fc is not None else []) + [
+            {"idx": it["idx"], "name": it["name"], "title": display_title(it), "kind": it["kind"]}
+            for it in items
+        ]
     info = concert_page_info(c, slug, info, songs)
     navigation_flags = {
         fields["name"]: {
@@ -604,9 +1048,11 @@ def get_concert(slug: str, navigation: bool = False):
             "slug": slug, "has_cover_pool": c.has_cover_pool, "info": info,
             "items": item_rows,
             "songs": [{**fields, "idx": it["idx"], "artist": it.get("artist"), "notes": it.get("notes"),
-                       "start": segments[source.slug].get(it["name"], {}).get("start"),
-                       "end": segments[source.slug].get(it["name"], {}).get("end"),
-                       "cut_duration": cut_duration(source, it),
+                       "is_full_concert": bool(it.get("is_full_concert") or it.get("kind") == "full_concert"),
+                       "start": 0 if it.get("kind") == "full_concert" else segments[source.slug].get(it["name"], {}).get("start"),
+                       "end": info.get("duration") if it.get("kind") == "full_concert" else segments[source.slug].get(it["name"], {}).get("end"),
+                       "cut_duration": info.get("duration") if it.get("kind") == "full_concert" else cut_duration(source, it),
+                       "compliance": effective_compliance(source.song_dir(it)),
                        **navigation_flags.get(fields["name"], {})} for source, it, fields, _, _ in rows],
             "gaps": seg.get("gaps", []),
         }
@@ -623,8 +1069,11 @@ def get_concert(slug: str, navigation: bool = False):
         "songs": [
             ({**fields, "artist": it.get("artist"), "notes": it.get("notes"),
              "platform_covers_ready": platform_covers_ready(source.song_dir(it)),
+             "bili_post_ready": bili_post_ready(source.song_dir(it)),
+             "compliance": effective_compliance(source.song_dir(it)),
              **navigation_flags[fields["name"]]}
-            if refined is not None else song_summary(source, it, segments[source.slug], reviews[source.slug]) | fields)
+            if refined is not None else {**song_summary(source, it, segments[source.slug], reviews[source.slug]), **fields,
+                                         "is_full_concert": bool(it.get("is_full_concert") or it.get("kind") == "full_concert")})
             | {"cut_duration": cut_duration(source, it)}
             for source, it, fields, _, refined in rows
         ],
@@ -645,12 +1094,11 @@ def ass_lines(path):
     return out
 
 
-@app.get("/api/concerts/{slug}/songs/{name}")
-def get_song(slug: str, name: str):
+def review_song(slug, name):
     if slug.startswith("artist_") and name.startswith("youtube_"):
         selection = next(((c, it) for c, it in selection_library_entries(slug) if it["name"] == name), None)
         if selection:
-            return selection_song_preview(*selection)
+            return selection
     c = concert(slug)
     if getattr(c, "single_collection", None) and "~" in name:
         source_slug, _, source_name = name.partition("~")
@@ -659,9 +1107,17 @@ def get_song(slug: str, name: str):
         if (it["name"] != source_name or it.get("review_hidden") or single_group(it) != slug
                 or not standalone_single(source, read_json(source.info, {}))):
             raise HTTPException(404, "没有这首歌")
-        c, slug, name = source, source_slug, source_name
-    else:
-        it = song(c, name)
+        return source, it
+    return c, song(c, name)
+
+
+@app.get("/api/concerts/{slug}/songs/{name}")
+def get_song(slug: str, name: str):
+    c, it = review_song(slug, name)
+    if slug.startswith("artist_") and c.slug == SELECTION_SINGLES:
+        return selection_song_preview(c, it)
+    if c.slug != slug and "~" in name:
+        slug, name = c.slug, it["name"]
     d = c.song_dir(it)
     segs = {s["name"]: s for s in (c.load("segments") or {}).get("items", [])}
     rv = review.load(c)
@@ -699,23 +1155,44 @@ def get_song(slug: str, name: str):
         source = Path(selection["directory"]) / "source.mp4"
         # The selected source is exposed through a stable, allowlisted link.
         link = folder / "original-selected.mp4"
+        if link.is_file():
+            orig_url, orig_path = media_url(c, name, "vertical/original-selected.mp4"), link
+        elif (d / "preview.mp4").is_file():
+            orig_url, orig_path = media_url(c, name, "preview.mp4"), d / "preview.mp4"
+        else:
+            orig_url, orig_path = None, link
         originals = [{"key": "selected", "label": {"720p": "720p 原片片段", "ts": "TS 原片片段"}.get(selected_kind, "原片片段"),
-                      "url": media_url(c, name, "vertical/original-selected.mp4") if link.is_file() else None,
-                      "format": video_format(link), "start": 0}]
+                      "url": orig_url,
+                      "format": video_format(orig_path), "start": 0}]
     browser_portrait = None
     if name in read_json(c.dir / "browser_previews.json", {}).get("songs", []) and originals:
         source = next((row for row in originals if row["url"]), None)
         if source:
-            from workflow.portrait_browser import preview_data
             captions = next((d / "subs" / f for f in ("lyrics_poetic.ass", "lyrics_literal.ass", "lyrics.ass")
                              if (d / "subs" / f).is_file()), None)
-            browser_portrait = {**preview_data(c, it, d), **source,
+            if it.get("kind") == "full_concert":
+                crop = read_json(d / "vertical" / "preview_crop.json", {}).get("box")
+                pdata = {
+                    "preview_crop": crop,
+                    "style": read_json(ROOT / "workflow/portrait_style.json", {}),
+                    "header_text": {"song": it["title"], "song_zh": "", "en": it.get("artist") or "", "event": ""},
+                    "horizontal_caption_band": True,
+                    "portrait_soft_lower_edge": False,
+                    "box": crop or {"x": 0, "y": 0, "w": 1, "h": 1},
+                }
+            else:
+                from workflow.portrait_browser import preview_data
+                pdata = preview_data(c, it, d)
+            browser_portrait = {**pdata, **source,
                                 "captions": ass_lines(captions) if captions else []}
     from workflow.delivery_bundle import posting_paths, submission_records
     paths = posting_paths(d)
-    records = submission_records(c, it, paths=paths, entry=rv["songs"].get(name, {}))
-    bili, douyin = records["bilibili"], records["douyin"]
-    cover = douyin["selected_cover"]
+    if it.get("kind") == "full_concert":
+        bili, douyin, cover = {}, {}, None
+    else:
+        records = submission_records(c, it, paths=paths, entry=rv["songs"].get(name, {}))
+        bili, douyin = records["bilibili"], records["douyin"]
+        cover = douyin["selected_cover"]
     concert_info = concert_page_info(c, slug, read_json(c.info, {}), [it])
     content_report = read_json(d / "reports/content_check.json", {})
     boundary_review = read_json(d / "reports/boundary_review.json", {})
@@ -728,6 +1205,8 @@ def get_song(slug: str, name: str):
         "concert": {"slug": slug, "has_cover_pool": c.has_cover_pool,
                     "info": {key: concert_info.get(key) for key in ("title", "artist")}},
         "posting_paths": paths,
+        "bili_publish": bili_publish_info(d),
+        "bili_danmaku": bili_danmaku_info(d),
         "douyin_submission": douyin,
         "douyin_cover": cover,
         "source_review": info.get("source_review"),
@@ -741,6 +1220,8 @@ def get_song(slug: str, name: str):
         "source_note": info.get("source_note"),
         "source_format": original_format(c, d, info),
         "is_single": is_single,
+        "is_full_concert": it.get("kind") == "full_concert",
+        "full_concert_chapters": read_json(d / "chapters.json", None) if it.get("kind") == "full_concert" else None,
         "youtube_id": youtube_id,
         **({"youtube_metadata": selection_video_metadata(youtube_id)} if is_single and youtube_id else {}),
         "vertical_preview": None if info.get("preview_mode") == "browser" else portrait,
@@ -774,6 +1255,7 @@ def get_song(slug: str, name: str):
         # 两种展示共用同一份当前投稿资料。
         "bili_upload": json.dumps(bili, ensure_ascii=False, indent=2),
         "bili_upload_path": str((d / "post" / "bili_upload.json").resolve()),
+        "active_bili_covers": _active_bili_cover_urls(c, name, d, bili),
         # 歌曲中间的半透明 logo 水印计划（workflow/song/watermark.py），审核页只做预览，不改视频
         "watermark": read_json(d / "watermark.json", None),
         # 画面内容区域（去掉宽银幕的上下黑边）：左上角 logo、水印都相对它放
@@ -782,6 +1264,29 @@ def get_song(slug: str, name: str):
         "review_entry": rv["songs"].get(name, {}), "selected_cover_id": selected_id,
         "cover_selected": bool(rv["songs"].get(name, {}).get("cover")) or has_picked_cover(d),
     }
+
+
+def _active_bili_cover_urls(c, name, d, bili):
+    """Resolve active B站 16:9 / 4:3 cover paths from post/bili_upload.json to serveable media URLs."""
+    out = {}
+    if not isinstance(bili, dict):
+        return out
+    d_res = d.resolve()
+    for ratio, key in (("16x9", "封面16:9"), ("4x3", "封面4:3")):
+        raw = str(bili.get(key) or "").strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_file():
+            continue
+        try:
+            rel = p.resolve().relative_to(d_res).as_posix()
+            out[ratio] = media_url(c, name, rel)
+        except ValueError:
+            cand = d / "covers/ai" / p.name
+            if cand.is_file():
+                out[ratio] = media_url(c, name, "covers/ai/" + p.name)
+    return out
 
 
 def selection_video_metadata(video_id):
@@ -798,9 +1303,16 @@ def selection_video_metadata(video_id):
 def selection_song_preview(c, it):
     directory = c.song_dir(it)
     info = read_json(directory / "song.json", {})
+    bili_rec = read_json(directory / "post/bili_upload.json", {})
     data = {
         "name": it["name"], "title": display_title(it), "artist": group_artist(it), "selection_preview": True,
+        "notes": it.get("notes"),
+        "concert": {"slug": c.slug}, "products": product_data(c, it["name"], directory),
         "youtube_id": it["youtube_id"], "youtube_metadata": selection_video_metadata(it["youtube_id"]),
+        "compliance": effective_compliance(directory),
+        "bili_publish": bili_publish_info(directory),
+        "bili_danmaku": bili_danmaku_info(directory),
+        "active_bili_covers": _active_bili_cover_urls(c, it["name"], directory, bili_rec),
         "source_format": original_format(c, directory, info),
     }
     assets = refined_song_assets(directory)
@@ -825,8 +1337,11 @@ def selection_song_preview(c, it):
 @app.get("/api/concerts/{slug}/songs/{name}/posting")
 def get_posting(slug: str, name: str):
     from workflow.delivery_bundle import submission_records
-    c = concert(slug)
-    return submission_records(c, song(c, name))
+    c, item = review_song(slug, name)
+    song_dir = c.song_dir(item)
+    if c.slug == SELECTION_SINGLES and not bili_post_ready(song_dir):
+        return {"bilibili": {}, "douyin": {}}
+    return {**submission_records(c, item), "bili_danmaku": bili_danmaku_info(song_dir)}
 
 
 @app.post("/api/concerts/{slug}/songs/{name}/review")
@@ -862,6 +1377,46 @@ def pool_concert(slug):
     if not c.has_cover_pool:
         raise HTTPException(404, "此场次按单曲选择封面")
     return c
+
+
+@app.get("/api/concerts/{slug}/full_concert/chapters")
+def get_full_concert_chapters(slug: str):
+    c = concert(slug)
+    ch_p = c.songs / "00_full_concert/chapters.json"
+    if not ch_p.is_file():
+        raise HTTPException(404, "该场次尚未生成完整全场预览版")
+    return read_json(ch_p)
+
+
+@app.post("/api/concerts/{slug}/full_concert/rebuild")
+def post_full_concert_rebuild(slug: str):
+    from workflow.full_concert import rebuild_full_concert_subs
+    c = concert(slug)
+    try:
+        res = rebuild_full_concert_subs(c)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    return {"rebuilt": res, "chapters": read_json(c.songs / "00_full_concert/chapters.json", {})}
+
+
+@app.post("/api/concerts/{slug}/full_concert/edit_unit")
+def post_full_concert_edit_unit(slug: str, body: dict = Body(...)):
+    from workflow.full_concert import propagate_full_concert_edit
+    c = concert(slug)
+    if "unit_idx" not in body:
+        raise HTTPException(400, "缺少 unit_idx")
+    try:
+        return propagate_full_concert_edit(
+            c,
+            int(body["unit_idx"]),
+            orig=body.get("orig"),
+            zh=body.get("zh"),
+            abs_start_ms=body.get("abs_start_ms"),
+            abs_end_ms=body.get("abs_end_ms"),
+            dropped=body.get("dropped"),
+        )
+    except (KeyError, ValueError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.get("/api/concerts/{slug}/cover_pool")
@@ -901,7 +1456,7 @@ def post_cover_pool_assign(slug: str):
 @app.get("/api/concerts/{slug}/album_covers")
 def get_album_covers(slug: str, fresh: bool = False):
     c = concert(slug)
-    key = "album-bili-v1-" + hashlib.sha256(slug.encode()).hexdigest()
+    key = "album-bili-v2-" + hashlib.sha256(slug.encode()).hexdigest()
     snapshot = review_snapshot(key)
     build = lambda: build_album_covers(c, slug)
     data = dict(snapshot.get(build, 10, force=fresh))
@@ -924,14 +1479,16 @@ def collection_candidates(entries, slug):
 
 
 def collection_info(c, slug, title, entries=None, options=None):
-    from workflow.bili_collection import COVER_LAYOUT_VERSION, cover_output_path, defaults, performance_description, storage_path
+    from workflow.bili_collection import (
+        COVER_LAYOUT_VERSION, cover_output_path, default_collection_title,
+        defaults, performance_description, storage_path,
+    )
     entries = review_song_entries(c, slug) if entries is None else entries
     songs = [it for _, it, _, _ in entries]
     options = collection_candidates(entries, slug) if options is None else options
     saved = read_json(storage_path(c, slug), {})
-    if c.slug != "singles":
-        original = read_json(c.info, {})
-        title = concert_display_title(original | {"title": original.get("title_zh") or original.get("title") or title}, slug)
+    original = read_json(c.info, {}) if c.slug != "singles" else {"selection_only": True}
+    title = default_collection_title(original, slug, title)
     generated = defaults(title, songs)
     description = performance_description(c, songs, title)
     info = generated | saved
@@ -987,7 +1544,7 @@ def collection_cover(slug: str, v: str = "", thumb: bool = False):
 def build_album_covers(c, slug):
     rows = []
     entries = review_song_entries(c, slug)
-    for number, (source, it, _, _) in enumerate(entries):
+    for number, (source, it, _, refined) in enumerate(entries):
         directory = source.song_dir(it) / "covers/ai"
         masters = [row for row in read_json(directory / "masters.json", [])
                    if (row.get("model") or (row.get("review_hash") and row.get("artwork_method") == "source_with_ai"))
@@ -1004,7 +1561,9 @@ def build_album_covers(c, slug):
         fields = review_track_fields(source, it, slug)
         if fields["name"] == it["name"] and len(it["title"].split(" / ")) >= 3:
             fields["title"] = compact_cover_title(source, it)
-        rows.append({"number": number, **fields, "url": urls["16x9"], "bili_4x3_url": urls["4x3"], "updated": updated})
+        rows.append({"number": number, **fields, "selection_preview": refined is not None,
+                     "url": urls["16x9"], "bili_4x3_url": urls["4x3"], "updated": updated,
+                     "compliance": effective_compliance(source.song_dir(it))})
     songs = [it for _, it, _, _ in entries]
     return {"covers": rows, "title": concert_page_info(c, slug, read_json(c.info), songs).get("title") or slug,
             "artist_collection": slug.startswith("artist_")}
@@ -1012,8 +1571,8 @@ def build_album_covers(c, slug):
 
 @app.get("/api/concerts/{slug}/songs/{name}/cover_design")
 def get_cover_design(slug: str, name: str):
-    c = concert(slug)
-    it = song(c, name)
+    c, it = review_song(slug, name)
+    slug, name = c.slug, it["name"]
     directory = c.song_dir(it) / "covers"
     from workflow.cover_frames import candidate_frames
     raw = [{k: v for k, v in row.items() if k not in {"path", "source"}} |
@@ -1085,8 +1644,7 @@ def get_cover_frame(slug: str, name: str, frame_id: str, thumb: bool = False):
     from workflow.cover_frames import candidate_frames
     from workflow.vertical_cover import original_frame
     import tempfile
-    c = concert(slug)
-    item = song(c, name)
+    c, item = review_song(slug, name)
     row = next((r for r in candidate_frames(c, item) if r["id"] == frame_id), None)
     if row is None:
         raise HTTPException(404, "候选帧不存在")
@@ -1373,23 +1931,44 @@ def cover_frame_ab_runs():
 
 @app.get("/api/cover_frame_ab/{run_id}")
 def cover_frame_ab(run_id: str):
-    """一次对比的清单。只读 songs.json 和汇总 index.json 两个文件，不逐首读 rank.json。"""
+    """一次对比的清单。只读 songs.json、汇总 index.json 与可选的线上替换 state.json。"""
+    import re as _re
     d = cover_ab_run(run_id)
     songs = read_json(d / "songs.json", []) or []
     index = read_json(d / "index.json", {}) or {}
+    rep_state = read_json(ROOT / "work" / f"cover_replace_{run_id}" / "state.json", {}) or {}
+    rep_results = rep_state.get("results") or {}
     items = []
+    replaced_count = 0
     for i, s in enumerate(songs):
+        key = f"{s['slug']}/{s['name']}"
         row = {"index": i, "slug": s["slug"], "artist": s.get("artist") or "", "title": s["title"],
-               "show": s.get("show") or s["slug"], "old_time": s["history_time"], "done": False}
-        got = index.get(f"{s['slug']}/{s['name']}")
+               "show": s.get("show") or s["slug"], "old_time": s["history_time"], "done": False,
+               "qc_score": None, "qc_ok": None, "qc_issue": "",
+               "ab_verdict": "", "ab_reason": "",
+               "replaced": False, "replaced_bvid": "", "replaced_at": ""}
+        got = index.get(key)
         if got:
-            row.update(done=True, new_time=got.get("new_time"), tier=got.get("tier", ""), borrowed=got.get("borrowed"),
-                       reason=got.get("reason", ""), v=got.get("v", ""), cands=bool(got.get("cands")), has=got.get("has"))
+            tier = str(got.get("tier") or "")
+            m_sc = _re.search(r"海报QC\s*(\d+)/10", tier)
+            m_iss = _re.search(r"待微调[:：]\s*([^）\)]+)", tier)
+            qc_score = int(m_sc.group(1)) if m_sc else None
+            qc_ok = ("待微调" not in tier) if m_sc else None
+            qc_issue = m_iss.group(1).strip() if m_iss else ""
+            row.update(done=True, new_time=got.get("new_time"), tier=tier, borrowed=got.get("borrowed"),
+                       reason=got.get("reason", ""), v=got.get("v", ""), cands=bool(got.get("cands")), has=got.get("has"),
+                       qc_score=qc_score, qc_ok=qc_ok, qc_issue=qc_issue,
+                       ab_verdict=str(got.get("ab_verdict") or ""), ab_reason=str(got.get("ab_reason") or ""))
+        rep = rep_results.get(key)
+        if isinstance(rep, dict) and rep.get("status") == "verified":
+            replaced_count += 1
+            row.update(replaced=True, replaced_bvid=str(rep.get("bvid") or ""),
+                       replaced_at=str(rep.get("updated_at") or ""))
         items.append(row)
     meta = read_json(d / "run.json", {}) or {}
     return {"id": run_id, "kind": meta.get("kind", "frames"), "columns": meta.get("columns"), "prompt": meta.get("prompt", ""),
             "name": meta.get("name", ""), "note": meta.get("note", ""), "created": meta.get("created", ""), "items": items,
-            "total": len(items), "done": sum(r["done"] for r in items)}
+            "total": len(items), "done": sum(r["done"] for r in items), "replaced_count": replaced_count}
 
 
 @app.get("/api/cover_frame_ab/{run_id}/{index}/candidates")
@@ -1445,6 +2024,72 @@ def media(slug: str, path: str, v: str = "", thumb: bool = False):
     if thumb and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
         return cover_image_response(f, True, cache)
     return FileResponse(f, headers={"Cache-Control": cache})
+
+
+from server import series_api as _series_api
+
+
+@app.get("/api/series")
+def api_series_list():
+    return _series_api.list_series()
+
+
+@app.get("/api/series/{series_id}")
+def api_series_detail(series_id: str):
+    return _series_api.get_series_detail(series_id)
+
+
+@app.post("/api/series/{series_id}/editions/{edition_id}/posting")
+def api_series_save_posting(series_id: str, edition_id: str, payload: dict = Body(...)):
+    return _series_api.save_edition_posting(series_id, edition_id, payload)
+
+
+@app.get("/api/series/{series_id}/media/{rel_path:path}")
+def api_series_media(series_id: str, rel_path: str):
+    f = _series_api.resolve_series_media_file(series_id, rel_path)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/series/{series_id}/raw/{track_id}")
+def api_series_raw_media(series_id: str, track_id: str):
+    f = _series_api.resolve_track_raw_file(series_id, track_id)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/series/{series_id}/clips")
+def api_series_clips(series_id: str):
+    return _series_api.get_series_clips(series_id)
+
+
+@app.get("/api/series/{series_id}/clips/{club}/{filename}")
+def api_series_clip_file(series_id: str, club: str, filename: str):
+    f = _series_api.resolve_series_clip_file(series_id, club, filename)
+    return FileResponse(f, headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.post("/api/series/{series_id}/clips/{club}/{filename}")
+def api_series_clip_update(series_id: str, club: str, filename: str, payload: dict = Body(...)):
+    return _series_api.update_series_clip(series_id, club, filename, payload)
+
+
+@app.get("/api/series/{series_id}/edit_plan/{club}")
+def api_series_edit_plan(series_id: str, club: str):
+    return _series_api.get_club_edit_plan(series_id, club)
+
+
+@app.post("/api/series/{series_id}/edit_plan/{club}")
+def api_series_edit_plan_save(series_id: str, club: str, payload: dict = Body(...)):
+    return _series_api.save_club_edit_plan(series_id, club, payload)
+
+
+@app.post("/api/series/{series_id}/edit_plan/{club}/rebuild")
+def api_series_edit_plan_rebuild(series_id: str, club: str):
+    return _series_api.rebuild_club_edit_plan(series_id, club)
+
+
+@app.get("/api/series/{series_id}/blueprint")
+def api_series_blueprint(series_id: str):
+    return _series_api.get_series_blueprint(series_id)
 
 
 class NoCacheStatic(StaticFiles):

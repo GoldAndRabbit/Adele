@@ -430,6 +430,24 @@
         "approximate": true,
         "status": "ready"
       }
+    },
+    "oliviadean": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@oliviadean",
+        "checked_at": "2026-12-16T01:51:27.882872+00:00",
+        "count": 1240000,
+        "approximate": true,
+        "status": "ready"
+      }
+    },
+    "RAYEofficial": {
+      "youtube": {
+        "source_url": "https://www.youtube.com/@RAYEofficial",
+        "checked_at": "2026-12-16T01:52:31.100370+00:00",
+        "count": 1980000,
+        "approximate": true,
+        "status": "ready"
+      }
     }
   }
 }

@@ -98,6 +98,7 @@ class ProgressRefreshTests(unittest.TestCase):
                 (folder / "concert.json").write_text(json.dumps({"title": slug, **info}))
                 (folder / "setlist.json").write_text(json.dumps({"items": [
                     {"idx": index, "name": name, "title": name, "kind": "song", "artist": "Adele",
+                     "notes": "测试场次",
                      "youtube_id": video_id}
                     for index, (name, video_id) in enumerate(songs, 1)
                 ]}))
@@ -105,7 +106,7 @@ class ProgressRefreshTests(unittest.TestCase):
             finished = "Finished123"
             preview = "NewPreview1"
             pending = "StillWait12"
-            register("singles", [("already_finished", finished)])
+            register("singles", [("already_finished", finished)], artist="Adele", artist_zh="阿黛尔")
             register("selection_singles", [(f"youtube_{key}", key) for key in (finished, preview, pending)],
                      selection_only=True, input_kind="single")
             register("concert", [("opening", None), ("closing", None)])
@@ -116,6 +117,9 @@ class ProgressRefreshTests(unittest.TestCase):
                 (directory / "subs").mkdir()
                 (directory / "subs/lyrics_poetic.ass").write_text("captions")
                 (directory / "song.json").write_text('{"slice": [30, 90]}')
+            posting_folder = root / "selection_singles" / "songs" / f"youtube_{preview}" / "post"
+            posting_folder.mkdir()
+            (posting_folder / "bili_upload.json").write_text(json.dumps({"标题": "Example post"}))
 
             slug = review_server.artist_slug("Adele")
             with patch.object(paths, "CONCERTS", root), patch.object(review_server, "CONCERTS", root), patch.object(
@@ -130,6 +134,13 @@ class ProgressRefreshTests(unittest.TestCase):
                 nav = review_server.get_concert(slug, navigation=True)
                 self.assertEqual([row["name"] for row in nav["songs"]], expected)
                 self.assertEqual([row["subtitles_ready"] for row in nav["songs"][:2]], [True, False])
+                summaries = review_server.get_concert(slug)["songs"]
+                self.assertEqual([row["bili_post_ready"] for row in summaries[:2]], [True, False])
+                self.assertEqual(review_server.get_posting(slug, expected[1]), {"bilibili": {}, "douyin": {}})
+                with patch("workflow.delivery_bundle.submission_records") as records:
+                    review_server.get_posting(slug, expected[0])
+                    source, item = records.call_args.args
+                    self.assertEqual((source.slug, item["name"]), ("selection_singles", expected[0]))
                 concert = review_server.get_concert("concert", navigation=True)
                 self.assertEqual([row["name"] for row in concert["songs"]], ["opening", "closing"])
                 detail = review_server.get_song(slug, expected[0])
@@ -143,6 +154,7 @@ class ProgressRefreshTests(unittest.TestCase):
                 self.assertTrue(album["artist_collection"])
                 self.assertEqual([row["name"] for row in album["covers"]], expected)
                 self.assertEqual([row["number"] for row in album["covers"]], [0, 1, 2])
+                self.assertEqual([row["selection_preview"] for row in album["covers"]], [True, True, False])
                 self.assertTrue(all(row["url"] is None and row["bili_4x3_url"] is None for row in album["covers"]))
                 self.assertEqual(review_server.collection_info(artist, slug, album["title"])["title"], "Adele")
 

@@ -54,7 +54,9 @@ def prepare_browser(concert,item,*,native_playback_verified=False):
      filters.extend([f'zscale={matrix}{resize}t=linear:npl=100', 'format=gbrpf32le',
                      'zscale=p=bt709', 'tonemap=mobius', 'zscale=t=bt709:m=bt709:r=limited', 'format=yuv420p'])
     elif video['height']>1080:filters.append('scale=-2:1080')
-    subprocess.run([cover_ffmpeg(),'-nostdin','-v','error','-ss',str(a),*(['-c:a',audio_decoder] if audio_decoder else []),'-i',str(source),'-t',str(b-a),'-map','0:v:0','-map','0:a:0',*(['-vf',','.join(filters)] if filters else []),'-c:v','h264_videotoolbox','-a53cc','0','-b:v','10M','-pix_fmt','yuv420p','-c:a','aac','-b:a','256k','-movflags','+faststart',str(pending)],check=True)
+    from workflow.original_master import seek_args
+    before_seek, after_seek = seek_args(a)
+    subprocess.run([cover_ffmpeg(),'-nostdin','-v','error',*before_seek,*(['-c:a',audio_decoder] if audio_decoder else []),'-i',str(source),*after_seek,'-t',str(b-a),'-map','0:v:0','-map','0:a:0',*(['-vf',','.join(filters)] if filters else []),'-c:v','h264_videotoolbox','-a53cc','0','-b:v','10M','-pix_fmt','yuv420p','-c:a','aac','-b:a','256k','-movflags','+faststart',str(pending)],check=True)
     check=probe(pending)
     if abs(float(check['format']['duration'])-(b-a))>.25:raise ValueError('原片切片时长不符')
     pending.replace(out)

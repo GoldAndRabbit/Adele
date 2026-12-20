@@ -1,6 +1,6 @@
 import unittest
 
-from workflow.selection_library import exclusion_reason, select_videos
+from workflow.selection_library import exclusion_reason, merge_artists, select_videos
 from workflow.selection_download import build_queue
 
 
@@ -33,3 +33,17 @@ class SelectionLibraryTests(unittest.TestCase):
     def test_queue_independently_rejects_stale_audio_rows(self):
         artist = dict(name='Artist', id='artist', videos=[video(1), video(2, 'Song (Audio)'), video(3, duration=119)])
         self.assertEqual([v['video_id'] for v in build_queue({'artists': [artist]})], ['video1'])
+
+    def test_custom_top_40_limit_and_merge_order(self):
+        rows = [video(i, 'Artist - Lyric Video' if i <= 30 else 'Artist - Music Video') for i in range(1, 101)]
+        selected, excluded = select_videos(rows, limit=40, source_limit=100)
+        self.assertEqual(len(selected), 40)
+        self.assertEqual([v['rank'] for v in selected], list(range(31, 71)))
+        self.assertEqual(len(excluded), 30)
+
+        merged = merge_artists(
+            [{'id': 'adele', 'name': 'Adele', 'videos': []}, {'id': 'OliviaRodrigo', 'name': 'Old', 'videos': []}],
+            [{'id': 'OliviaRodrigo', 'name': 'Olivia Rodrigo', 'videos': [video(1)]}, {'id': 'oliviadean', 'name': 'Olivia Dean', 'videos': []}],
+        )
+        self.assertEqual([a['id'] for a in merged], ['adele', 'OliviaRodrigo', 'oliviadean'])
+        self.assertEqual(len(merged[1]['videos']), 1)

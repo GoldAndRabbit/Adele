@@ -55,7 +55,8 @@ def artwork_cover(concert, item, master, size):
     labels = header_labels(concert, item)
     artist = labels['zh'] + ' / ' + labels['en']
     title_lines = textwrap.wrap(title, width=30, break_long_words=False) if len(title) > 35 else [title]
-    title_key = 'cjk_sc' if any('\u3400' <= char <= '\u9fff' for char in title) else 'cjk'
+    title_key = make_cover.cover_title_font_key(title,
+        'cjk_sc' if any('\u3400' <= char <= '\u9fff' for char in title) else 'cjk')
     title_font = min((make_cover.fit_width(line, title_key, int(width * .87), int(width * (.085 if len(title_lines)>1 else .12)))
                       for line in title_lines), key=lambda font: font.size)
     artist_font = make_cover.fit_width(artist, 'sub', int(width * .88), int(width * .04))
@@ -109,7 +110,7 @@ def confirmed_cover_copy(concert, item):
 
 def branded_cover(concert, item, frame, compact=True, size=(1920, 1080), crop_x=.5, brand_scale=1.0,
                   credit_bottom=None, credit_offset=None, protected_boxes=(), layout_review=None,
-                  replacement_copy=None, single_line_title=False):
+                  replacement_copy=None, single_line_title=False, repair_credit_layout=False, credit_center_offset=0):
     """Render a landscape cover using the song credits and the channel artwork."""
     frame = ImageOps.fit(frame, size, method=Image.Resampling.LANCZOS, centering=(crop_x, .5))
     from workflow.templates import relayout_cover_text
@@ -126,8 +127,10 @@ def branded_cover(concert, item, frame, compact=True, size=(1920, 1080), crop_x=
     args.brand_scale = brand_scale
     args.credit_bottom_fraction = credit_bottom
     args.credit_offset_px = credit_offset
+    args.credit_center_offset = credit_center_offset
     args.credit_protected_boxes = protected_boxes
     args.single_line_title = single_line_title
+    args.repair_credit_layout = repair_credit_layout
     result = make_cover.compose(frame, args)
     if layout_review is not None:
         layout_review.update(getattr(args, 'credit_layout_review', {}))
@@ -168,6 +171,7 @@ def render_variants(concert, item, master, label='AI 母图试排', *, compact=T
             position_args = dict(
                 credit_bottom=framing.get('credit_bottom_by_ratio', {}).get(ratio),
                 credit_offset=framing.get('credit_offset_by_ratio', {}).get(ratio),
+                credit_center_offset=framing.get('credit_center_offset_by_ratio', {}).get(ratio, 0),
                 protected_boxes=framing.get('credit_protected_boxes_by_ratio', {}).get(ratio, ()),
                 layout_review=position)
             if ratio == '3x4' and portrait:

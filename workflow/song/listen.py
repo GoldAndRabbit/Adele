@@ -79,8 +79,13 @@ MAX_WPS = 20.0   # 识别结果的语速上限（词/秒，按 10 s 一格算）
                  # 识别卡进循环时会到 100 以上（Lorde Broken Glass 第 2 遍：40 s 里同一段副歌重复了 2600 多个词）
 
 
-def recognize(y, sr, key, cache, a, b, src):
+def recognize(y, sr, key, cache, a, b, src, _depth=0):
     ws = AM.asr_words(y[int(a * sr):int(b * sr)], sr, key, cache, t0=a)
+    # Qwen3.1-ASR can return HAVE_NO_WORDS for an entire 30-60s chunk if its start contains stadium cheers/noise.
+    # Recursively bisect empty chunks (>= 18s, up to 2 levels -> ~10s sub-chunks) to recover sung verses cleanly!
+    if not ws and (b - a) >= 18.0 and _depth < 2:
+        mid = round((a + b) / 2.0, 2)
+        return recognize(y, sr, key, cache, a, mid, src, _depth + 1) + recognize(y, sr, key, cache, mid, b, src, _depth + 1)
     ws = [w for w in ws if a - 0.5 <= w["s"] <= b + 0.5]   # 时间落在这段音频外面的：识别错了
     bins = {}
     for w in ws:
@@ -125,6 +130,127 @@ def drop_crammed(reads):
     if dropped:
         print("识别时间戳挤成一团（别的几遍同一时间词少得多），这几遍这几秒不用：" + "；".join(dropped), flush=True)
     return out
+
+
+# 多遍互证（I Knew You Were Trouble 温哥华 0:25～0:35：第 1 遍把 12 s 后才唱的两句提前吐出、每个词 40 ms，
+# 别的几遍这时只听到拖长的「Without me」；对齐只数「几遍听到」、不看「几遍本该听到却没听到」，把它当成了锚点）
+WITNESS_MARGIN = 1.5  # 别的遍的音频段两端这么多秒内不算覆盖（模型对截取起止敏感）
+WITNESS_NEAR = 1.5    # 别的遍在 ±这么多秒内听到读音相近的词，算印证
+WITNESS_SIM = 0.8     # 读音相近
+WITNESS_MIN = 2       # 至少这么多遍独立覆盖，才谈得上「没人印证」
+LONE_RUN = 4          # 连续这么多个无人印证的词，才整串检查
+SQUEEZED = 0.085      # 识别给的单词时长 ≤ 这么多秒：时间被压扁（正常演唱一个词很少这么短）
+REFUTE_DENSE = 0.5    # 别的遍在同一时间听到的词数 ≥ 这串的这么多倍：听到的是别的内容
+AWAKE_DENSE = 0.25    # 低于这个倍数算别的遍这时基本安静（轻声、观众合唱）：位移不能只凭「别处听到」
+SHIFT_WIN = 20.0      # 这串的实词被别的遍在 ±这么多秒的别处听到：真歌词放错了时间
+SHIFT_FRAC = 0.6
+
+
+def _witness_passes(reads):
+    from .align import tokens
+    out = []
+    for ws in reads:
+        ws = sorted(ws, key=lambda w: w["s"])
+        out.append({"ws": ws, "starts": [w["s"] for w in ws],
+                    "keys": [[(t[0], t[1]) for t in tokens(w["w"])] for w in ws],
+                    "segs": {tuple(w["seg"]) for w in ws if w.get("seg")}})
+    return out
+
+
+def _witnesses(i, passes, own, a, b):
+    """覆盖 [a, b] 的独立几遍：音频段和这一遍完全相同、或彼此相同的，结果一样，只算一个。"""
+    seen = set()
+    for j, q in enumerate(passes):
+        if j == i:
+            continue
+        cov = [s for s in q["segs"] if s[0] + WITNESS_MARGIN <= a and b <= s[1] - WITNESS_MARGIN]
+        if not cov or cov[0] == own or cov[0] in seen:
+            continue
+        seen.add(cov[0])
+        yield q
+
+
+def _heard_near(q, keys, mid, lo, hi):
+    """q 在 mid 前后 [lo, hi] 秒的范围里，有没有读音相近的词（lo > 0 时只看离 mid 至少 lo 秒的）。"""
+    import bisect
+    from .align import sim
+    k = bisect.bisect_left(q["starts"], mid - hi)
+    while k < len(q["ws"]) and q["starts"][k] <= mid + hi:
+        if abs(q["starts"][k] - mid) >= lo and any(sim(a, b) >= WITNESS_SIM for a in keys for b in q["keys"][k]):
+            return True
+        k += 1
+    return False
+
+
+def _refuted(i, passes, run, witnesses=WITNESS_MIN):
+    """无人印证的这串词，有没有被别的遍反驳。只是别的遍这时没听到东西（轻声、观众合唱）不算。
+    时间被压扁是这一遍自己的特征，一个覆盖的遍没听到就够；另外几种反驳要靠多数，至少 WITNESS_MIN 遍覆盖。"""
+    words = [w for w, _ in run]
+    if sum(1 for w in words if w["e"] - w["s"] <= SQUEEZED) * 2 >= len(words):
+        return "时间被压扁"
+    if witnesses < WITNESS_MIN:
+        return None
+    own = tuple(words[0]["seg"]) if words[0].get("seg") else None
+    a, b = words[0]["s"] - 0.3, words[-1]["e"] + 0.3
+    counts = sorted(sum(1 for t in q["starts"] if a <= t <= b) for q in _witnesses(i, passes, own, a, b))
+    heard = counts[len(counts) // 2] if len(counts) >= WITNESS_MIN else 0
+    if heard >= REFUTE_DENSE * len(words):
+        return "别的遍听到的是别的内容"
+    if heard < AWAKE_DENSE * len(words):
+        return None   # 别的遍这时基本没听到东西：不算反驳（Chappell Good Luck Babe、Gaga Just Dance 的观众合唱段）
+    content = [(w, keys) for w, keys in run
+               if keys and (keys[0][1] == "k" or len(re.sub(r"\W", "", w["w"])) >= 4)]
+    if len(content) >= 2:
+        moved = 0
+        for w, keys in content:
+            mid = (w["s"] + w["e"]) / 2
+            moved += any(_heard_near(q, keys, mid, WITNESS_NEAR, SHIFT_WIN)
+                         for j, q in enumerate(passes) if j != i and own not in q["segs"])
+        if moved >= SHIFT_FRAC * len(content):
+            return "别的遍在别处听到这几句"
+    return None
+
+
+def drop_uncorroborated(reads):
+    """某一遍里连续一串词：覆盖这段的独立几遍都没在附近听到读音相近的词，而且被反驳了
+    （时间被压扁 / 别的遍这时听到别的内容 / 这几句别的遍在别处听到），这一遍这一串不用。
+    对齐只数「几遍听到」，不看「几遍本该听到却没听到」，这一步补上后一半。"""
+    passes = _witness_passes(reads)
+    out, dropped = [], []
+    for i, p in enumerate(passes):
+        lone = []
+        for w, keys in zip(p["ws"], p["keys"]):
+            mid = (w["s"] + w["e"]) / 2
+            own = tuple(w["seg"]) if w.get("seg") else None
+            wit = list(_witnesses(i, passes, own, mid - 1.0, mid + 1.0))
+            heard = any(_heard_near(q, keys, mid, 0.0, WITNESS_NEAR) for q in wit)
+            if keys and len(wit) == 1 and not heard:
+                # 只有一遍覆盖：它没听到，但别的遍（音频段在这里已接近结尾，不算覆盖）听到了，就不算无人印证
+                # （Betty 末尾第 2、3、4 遍都听到「kissing in my car again」，不能被唯一覆盖的第 1 遍一票否决）
+                heard = any(_heard_near(q, keys, mid, 0.0, WITNESS_NEAR) for j, q in enumerate(passes) if j != i)
+            lone.append(len(wit) if keys and wit and not heard else 0)
+        drop, run = set(), []
+        for idx, flag in enumerate(lone + [0]):
+            if flag:
+                run.append(idx)
+                continue
+            if len(run) >= LONE_RUN:
+                typical = sorted(lone[x] for x in run)[len(run) // 2]
+                why = _refuted(i, passes, [(p["ws"][x], p["keys"][x]) for x in run], typical)
+                if why:
+                    drop.update(run)
+                    first, last = p["ws"][run[0]], p["ws"][run[-1]]
+                    dropped.append(f"第 {i + 1} 遍 {first['s']:.1f}-{last['e']:.1f}s {len(run)} 个词（{why}）")
+            run = []
+        out.append([w for idx, w in enumerate(p["ws"]) if idx not in drop])
+    if dropped:
+        print("多遍互证：这几串只有一遍听到、而且被别的遍反驳，不用：" + "；".join(dropped), flush=True)
+    return out
+
+
+def clean(reads):
+    """进对齐之前的识别结果检查：挤成一团的，再加多遍互证。"""
+    return drop_uncorroborated(drop_crammed(reads))
 
 
 def independent(reads):

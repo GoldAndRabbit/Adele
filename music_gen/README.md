@@ -2,13 +2,10 @@
 
 填词、故事底稿、城市素材和 Suno 试听版本的本地工作台，独立于演唱会成品流程。
 
-```bash
-.venv/bin/python -m uvicorn music_gen.server:app --host 127.0.0.1 --port 8765
-```
+已合并挂载到主审稿服务（http://127.0.0.1:8160/），无需另起独立端口：
 
-在 http://127.0.0.1:8160/ 顶部点击「歌曲创作」，可直接打开「太原市歌」。独立入口 http://127.0.0.1:8765/ 在只有一首歌时直接进入，多首时列出全部。每首歌的地址是 `/songs/<slug>/`。
-
-标签页嵌入 8765 上的原工作台。歌词修改、故事草稿和素材收藏继续使用 8765 的浏览器 localStorage，与独立入口共用。
+- 在 http://127.0.0.1:8160/ 顶部点击「歌曲创作」即可打开，每首歌的同源直达地址为 `/songs/<slug>/`。
+- 页面里「人工编辑」保存的歌词稿经 `POST /songs/<slug>/api/lyric-edits` 写入歌曲目录的 `lyric-edits.json`，我在对话里能直接读到；以前存在浏览器 localStorage 的编辑稿，打开页面时会自动迁移过去。提交 Suno 前，后端 `creation.submission_lyrics` 会去掉（ang）（shuō）这类押韵或拼音批注，只保留纯歌词和段落标签；页面上的「预览提交歌词」用的是同一份规则。点「提交 Suno 音乐创作」后，生成的各版录音会进入版本列表，点击「在 Suno 试听」即可比较；提交创作不会触发下载或缓存，不再单独确认。
 
 ## 目录
 
@@ -23,6 +20,7 @@
 | `song.json` | 标题、localStorage 前缀 `storage`、参考原词 `reference_lyrics`、段落名 `sections`、导出名 `export`、页面文字 `texts` |
 | `recordings.json` | 试听版本：标题、`audio/` 下的音频、Suno 链接、生成参数、歌词时间轴 |
 | `songs.json` | 尚无音频的歌词稿 |
+| `lyric-edits.json` | 页面「人工编辑」保存的歌词稿，版本号 `version_stamp` 为北京时间 yymmddhhmmss，按它排序，`parent` 指向上一版 |
 | `materials-data.json` | 素材簿条目 |
 | `data.js`、`rhymes.js`、`versions-data.js`、`rhyme-labels.js` | 填词对照：逐行字数格、原词韵脚、四版歌词、韵尾读音 |
 | `story-data.js` | 故事底稿各阶段 |

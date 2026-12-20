@@ -432,6 +432,36 @@ class StandardWorkflowTests(unittest.TestCase):
             self.assertEqual(row["tracks"][0]["status"], "ready")
             self.assertEqual(row["tracks"][0]["input_video_path"], str((products / "video.mp4").resolve()))
 
+    def test_remote_disabled_runs_local_only_and_unreachable_remote_falls_back(self):
+        from workflow.delivery_config import resolve_remote
+        disabled = {"remote_enabled": False, "remote": "user@secondary"}
+        enabled = {"remote_enabled": True, "remote": "user@secondary"}
+        with patch("workflow.delivery_config.remote_reachable", side_effect=AssertionError("should not probe")):
+            self.assertEqual(resolve_remote(defaults=disabled, probe=True), "")
+            self.assertEqual(resolve_remote("user@cli", "user@batch", local=True, defaults=enabled, probe=True), "")
+        with patch("workflow.delivery_config.remote_reachable", return_value=False) as probe:
+            self.assertEqual(resolve_remote(defaults=enabled, probe=True), "")
+            self.assertEqual(resolve_remote("user@cli", defaults=disabled, probe=True), "")
+            self.assertEqual(probe.call_count, 2)
+        with patch("workflow.delivery_config.remote_reachable", return_value=True):
+            self.assertEqual(resolve_remote(defaults=enabled, probe=True), "user@secondary")
+            self.assertEqual(resolve_remote("user@cli", defaults=disabled, probe=True), "user@cli")
+
+    def test_worker_times_out_when_remote_ssh_stays_unreachable(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            concert = self.concert(tmp)
+            task = Path(tmp) / "task.json"
+            write_json(task, {"concert": "show", "song": "one", "stages": ["delivery"],
+                              "options": {"remote_wait_seconds": 0}})
+            err = subprocess.CalledProcessError(255, ["ssh"])
+            with patch.object(pipeline, "Concert", return_value=concert), \
+                    patch("workflow.delivery.Remote") as remote_cls:
+                remote_cls.return_value.command.side_effect = err
+                with self.assertRaises(RuntimeError) as ctx:
+                    pipeline.worker(task, "user@offline")
+            self.assertIn("无法连接", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

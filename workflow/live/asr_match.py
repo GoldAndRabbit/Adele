@@ -76,7 +76,14 @@ def asr_words(y, sr, key, cache_path, t0=0.0, *, request_timeout=600, attempts=6
         cache[h] = r.json() if r is not None else {"output": {"output": {"sentence": {"words": []}}}}
         from .paths import write_json
         write_json(cache_path,cache)
-    sent = cache[h]["output"]["output"]["sentence"]
+    entry = cache[h]
+    if isinstance(entry, dict) and isinstance(entry.get("output"), dict):
+        inner = entry["output"].get("output") if isinstance(entry["output"].get("output"), dict) else entry["output"]
+        sent = inner.get("sentence") or {"words": []}
+    elif isinstance(entry, dict) and isinstance(entry.get("sentence"), dict):
+        sent = entry["sentence"]
+    else:
+        sent = {"words": []}
     return decode_sentence(sent,t0,clamp_long_words=clamp_long_words)
 
 

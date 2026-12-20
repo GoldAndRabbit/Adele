@@ -46,7 +46,7 @@ def worker(folder, source):
         raise RuntimeError('插帧缓存必须在本机内置盘')
     with locked(CACHE/'separator.lock', blocking=True), tempfile.TemporaryDirectory(dir=CACHE, prefix='interpolate-') as cache:
         same_disk = folder.stat().st_dev == CACHE.stat().st_dev
-        ensure_space(CACHE, RESERVE + (output_budget(policy) if same_disk else 0), certificate['source_sha256'])
+        ensure_space(CACHE, RESERVE + (output_budget(policy) if same_disk else 0), certificate['source_sha256'], keep=(cache,), repo=ROOT)
         if not same_disk and shutil.disk_usage(folder).free < output_budget(policy):
             raise RuntimeError('成品盘可用空间不足')
         encode_job(policy, source, folder, Path(cache), folder)

@@ -110,7 +110,19 @@ def norm(t):
 
 
 def sim(a, b):
-    return fuzz.ratio(norm(a), norm(b))
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return 0
+    return fuzz.ratio(na, nb)
+
+
+def _same_side(a, b, thr):
+    na, nb = norm(a), norm(b)
+    if not na and not nb:
+        return True
+    if not na or not nb:
+        return False
+    return fuzz.ratio(na, nb) >= thr
 
 
 def segments(reads, step):
@@ -118,10 +130,12 @@ def segments(reads, step):
     blank = [t for t, o, z in reads if not o and not z]   # 没有字幕的帧：两句之间真正的空档
     groups = []
     for t, o, z in reads:
+        if not o and not z:
+            continue
         g = groups[-1] if groups else None
         if g and t - g["frames"][-1][0] <= step * 1.5 and (sim(o, g["frames"][-1][1]) >= 80 or sim(z, g["frames"][-1][2]) >= 80):
             g["frames"].append((t, o, z))
-        elif o or z:
+        else:
             groups.append({"frames": [(t, o, z)]})
     vote = lambda xs: max(Counter(x for x in xs if x).items(), key=lambda kv: (kv[1], len(kv[0])), default=("", 0))[0]
     segs = [{"start": g["frames"][0][0], "end": g["frames"][-1][0] + step,
@@ -129,7 +143,7 @@ def segments(reads, step):
     merged = []
     for s in segs:   # 被一帧没认出来拆开的同一句
         p = merged[-1] if merged else None
-        if (p and s["start"] - p["end"] <= 0.7 and sim(s["orig"], p["orig"]) >= 85 and sim(s["zh"], p["zh"]) >= 85
+        if (p and s["start"] - p["end"] <= 0.7 and _same_side(s["orig"], p["orig"], 85) and _same_side(s["zh"], p["zh"], 85)
                 and not any(p["end"] - step <= t < s["start"] for t in blank)):
             p["end"] = s["end"]
         else:

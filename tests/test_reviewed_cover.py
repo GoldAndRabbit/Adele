@@ -69,18 +69,24 @@ class ReviewedCoverTests(unittest.TestCase):
             selection.mkdir(parents=True)
             frame = selection/'frame.jpg'
             Image.new('RGB', (30, 20)).save(frame)
-            write_json(selection/'times.json', [[str(frame), 4], [str(frame), 8], [str(frame), 11]])
+            write_json(selection/'times.json', [[str(frame), at] for at in (4, 8, 11, 12, 14)])
             write_json(root/'vertical_source.json', {'songs': {'song': {'source': 'video.mp4', 'slice': [0, 15]}}})
+            (root/'song').mkdir()
+            logo_boxes = [[.90, .034, .979, .115]]
+            write_json(root/'song'/'song.json', {'cover_logo_boxes': logo_boxes})
 
             def select(system, prompt, images, *, label):
                 if label == '全曲封面候选比较':
                     self.assertIn('"ranked"', prompt)
                     self.assertNotIn('"index"', prompt)
-                    self.assertTrue(images[0][0].endswith('0, 1, 2'))
-                    return {'ranked': [2, 1, 99]}
+                    self.assertTrue(images[0][0].endswith('0, 1, 2, 3, 4'))
+                    return {'ranked': [2, 4, 3, 1, 99]}
                 self.assertIn('"index"', prompt)
                 self.assertNotIn('"ranked"', prompt)
-                self.assertEqual([x[0].split(',')[0] for x in images], ['index=2', 'index=1'])
+                if images[0][0].startswith('index=2,'):
+                    self.assertEqual([x[0].split(',')[0] for x in images], ['index=2', 'index=4', 'index=3'])
+                    return {'index': None, 'reason': 'Motion blur'}
+                self.assertEqual([x[0].split(',')[0] for x in images], ['index=1'])
                 return {'index': 1, 'lead_x': .5, 'scene_note': 'Singer at the microphone'}
 
             with patch('workflow.fibo_reference.ROOT', root), \
@@ -90,6 +96,7 @@ class ReviewedCoverTests(unittest.TestCase):
                  patch('workflow.fibo_reference.vision_json', side_effect=select):
                 reference = reselect(concert, item)
             self.assertEqual(reference['source_time'], 8)
+            self.assertEqual(reference['logo_boxes'], logo_boxes)
 
     def test_changed_reference_must_not_start_inference(self):
         with tempfile.TemporaryDirectory() as folder:

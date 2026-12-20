@@ -70,6 +70,29 @@ def season_edit(action, payload, retries=3):
         sys.exit(f"合集更新失败 {result.get('code')} {result.get('message')}")
 
 
+def season_delete(season_id, retries=3):
+    """删除指定 B 站合集（不影响合集内的视频稿件本身）。"""
+    import requests
+    from post_bili.upload import bili_cookies
+    cookies = bili_cookies()
+    response = requests.post(
+        "https://member.bilibili.com/x2/creative/web/season/del",
+        cookies=cookies,
+        headers={"User-Agent": "adele-workflow/1.0",
+                 "Referer": "https://member.bilibili.com/platform/upload-manager/ep"},
+        data={"id": int(season_id), "csrf": cookies["bili_jct"]},
+        timeout=40,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if result.get("code") in (256000, 20111) and retries:
+        time.sleep(60)
+        return season_delete(season_id, retries - 1)
+    if result.get("code") != 0:
+        raise ValueError(f"合集删除失败 id={season_id} code={result.get('code')} {result.get('message')}")
+    return result
+
+
 def episodes(args):
     data = json.loads(season("sections", args.season, "--json"))
     sections = data["sections"]
